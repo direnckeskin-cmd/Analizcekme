@@ -90,10 +90,10 @@ def ht_ft_from_scores(iy_skor, ms_skor):
     return f"{h}/{f}"
 
 
-def surpriz_oncelik_skoru(row, include_half_draw=True):
-    """1/2 ve 2/1 için 2; 1/X ve 2/X için 1; diğerleri için 0 döndürür."""
+def surpriz_oncelik_skoru(row, include_full_turn=True, include_half_draw=True):
+    """Seçili önceliklere göre 1/2-2/1 için 2, 1/X-2/X için 1, diğerleri için 0 döndürür."""
     ht_ft = ht_ft_from_scores(row['İY SKOR'], row['MS SKOR'])
-    if ht_ft in ['1/2', '2/1']:
+    if include_full_turn and ht_ft in ['1/2', '2/1']:
         return 2
     if include_half_draw and ht_ft in ['1/X', '2/X']:
         return 1
@@ -328,7 +328,7 @@ else:
 
 st.markdown("---")
 
-st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>📌 ANALİZ EDİLEN MAÇ (Örn: KAA Gent - St. Truidense)</p>", unsafe_allow_html=True)
+st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>📌 ANALİZ EDİLEN MAÇ (Örn: Atalanta - Rakip)</p>", unsafe_allow_html=True)
 mac_adi_input = st.text_input("Maç Adını Yazın (Örn: Iğdır FK - Ümraniyespor)", value="", placeholder="Takım A - Takım B yazarsan son 5 maç formunu da otomatik çeker...")
 
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>🎯 MAÇ SONUCU (MS) ORANLARI</p>", unsafe_allow_html=True)
@@ -361,6 +361,7 @@ with col9:
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR) ORANI (Boş bırakılabilir)</p>", unsafe_allow_html=True)
 kg_var_input = st.text_input("KG VAR", value="")
 
+liste_limiti = st.selectbox("🔢 Listelenecek Maç Sayısı", options=[20, 30, 50], index=1)
 otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
 surpriz_oncelik = st.checkbox("🔥 Sürprizleri (1/2 - 2/1) Öne Çek", value=True)
 yari_donus_oncelik = st.checkbox("🟡 1/X ve 2/X kırılmalarını da sürpriz sırasına al", value=True)
@@ -409,6 +410,7 @@ if btn_analiz:
 
     info_msg = ""
     warn_msg = ""
+    secilen_limit = int(liste_limiti)
 
     if otomatik_mod:
         secilen_tol = 0.02
@@ -438,16 +440,21 @@ if btn_analiz:
                 temp_filtre &= (df_calc[kg_var_col] >= kg_var_v - t) & (df_calc[kg_var_col] <= kg_var_v + t)
 
             secilen_tol = t
-            if temp_filtre.sum() >= 20 or t == 0.20:
+            if temp_filtre.sum() >= secilen_limit or t == 0.20:
                 filtre = temp_filtre
                 break
 
         df_tolerans = df_calc[filtre].copy()
 
         if not df_tolerans.empty:
-            if surpriz_oncelik:
+            if surpriz_oncelik or yari_donus_oncelik:
                 df_tolerans['surpriz_oncelik_skor'] = df_tolerans.apply(
-                    lambda r: surpriz_oncelik_skoru(r, include_half_draw=yari_donus_oncelik), axis=1
+                    lambda r: surpriz_oncelik_skoru(
+                        r,
+                        include_full_turn=surpriz_oncelik,
+                        include_half_draw=yari_donus_oncelik
+                    ),
+                    axis=1
                 )
                 df_tolerans = df_tolerans.sort_values(
                     by=['surpriz_oncelik_skor', 'Mesafe'], ascending=[False, True]
@@ -460,14 +467,29 @@ if btn_analiz:
                 benzerler = df_tolerans.copy()
                 info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. Hepsi listeleniyor."
             else:
-                benzerler = df_tolerans.head(20).copy()
-                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın 20 tanesi listeleniyor."
+                benzerler = df_tolerans.head(secilen_limit).copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {secilen_limit} tanesi listeleniyor."
         else:
             warn_msg = "⚠️ Bu aralıkta tam eşleşme bulunamadı, en yakın maçlar listeleniyor."
-            benzerler = df_calc.sort_values('Mesafe').head(20).copy()
+            benzerler = df_calc.sort_values('Mesafe').head(secilen_limit).copy()
     else:
-        info_msg = "🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın 20 maç listeleniyor."
-        benzerler = df_calc.sort_values('Mesafe').head(20).copy()
+        if surpriz_oncelik or yari_donus_oncelik:
+            df_sorted = df_calc.copy()
+            df_sorted['surpriz_oncelik_skor'] = df_sorted.apply(
+                lambda r: surpriz_oncelik_skoru(
+                    r,
+                    include_full_turn=surpriz_oncelik,
+                    include_half_draw=yari_donus_oncelik
+                ),
+                axis=1
+            )
+            benzerler = df_sorted.sort_values(
+                by=['surpriz_oncelik_skor', 'Mesafe'], ascending=[False, True]
+            ).head(secilen_limit).copy()
+            info_msg = f"🎯 Standart Mod: Seçili öncelik ve mesafe sırasıyla en yakın {secilen_limit} maç listeleniyor."
+        else:
+            info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {secilen_limit} maç listeleniyor."
+            benzerler = df_calc.sort_values('Mesafe').head(secilen_limit).copy()
 
     st.session_state["last_analysis"] = {
         "benzerler": benzerler,
