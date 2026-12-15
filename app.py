@@ -42,13 +42,29 @@ st.markdown("""
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_PATH = os.path.join(BASE_DIR, "ORAN ANALİZ TABLOSU.xlsb")
 
+# AI modunda sırayla denenecek MUTLAK tolerans adımları (Excel'deki C2 hücresi gibi: ±)
+TOL_ADIMLARI = [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+
+
+# ----------------------------------------------------------------------------
+# Yardımcı fonksiyonlar
+# ----------------------------------------------------------------------------
+def norm_col(col):
+    s = str(col).replace('İ', 'I').replace('ı', 'I').upper()
+    return re.sub(r'[^A-Z0-9]', '', s)
+
 
 def find_odd_column(columns, patterns):
-    """Sütun adlarını normalize edip verilen desenlere uyan ilk sütunu döndürür."""
-    for col in columns:
-        norm = re.sub(r'[^A-Z0-9]', '', str(col).upper().replace('İ', 'I'))
-        for pat in patterns:
-            if pat in norm:
+    """Önce TAM eşleşme arar (IY1 != IY1.5 UST), sonra 'içerir' eşleşmesine bakar."""
+    cols = list(columns)
+    for pat in patterns:
+        for col in cols:
+            if norm_col(col) == pat:
+                return col
+    for pat in patterns:
+        rx = re.compile(re.escape(pat) + r'(?![0-9])')
+        for col in cols:
+            if rx.search(norm_col(col)):
                 return col
     return None
 
@@ -57,7 +73,11 @@ def find_kg_var_column(columns):
     """Karşılıklı Gol (KG) bloğundaki VAR sütununu döndürür."""
     cols_list = list(columns)
     for col in cols_list:
-        norm = re.sub(r'[^A-Z0-9]', '', str(col).upper().replace('İ', 'I'))
+        if norm_col(col) == 'KGVAR':
+            return col
+
+    for col in cols_list:
+        norm = norm_col(col)
         if ('KARSILIKLI' in norm or 'KG' in norm) and 'VAR' in norm and 'YARI' not in norm and '1Y' not in norm and '2Y' not in norm:
             return col
 
@@ -79,25 +99,13 @@ def skor_ayir(s):
         return 0, 0
 
 
-def ht_ft_from_scores(iy_skor, ms_skor):
-    e_iy, d_iy = skor_ayir(iy_skor)
-    e_ms, d_ms = skor_ayir(ms_skor)
-    h = '1' if e_iy > d_iy else ('2' if d_iy > e_iy else 'X')
-    f = '1' if e_ms > d_ms else ('2' if d_ms > e_ms else 'X')
-    return f"{h}/{f}"
+def to_num(s):
+    """Virgüllü / metin oranları da sayıya çevirir. '-' ve boşlar NaN olur."""
+    if s.dtype == object:
+        s = s.astype(str).str.strip().str.replace(',', '.', regex=False)
+    return pd.to_numeric(s, errors='coerce')
 
 
-def otomatik_oncelik_skoru(row):
-    """1/2 ve 2/1 için 2, 1/X ve 2/X için 1, diğerleri için 0 döndürür."""
-    ht_ft = ht_ft_from_scores(row['İY SKOR'], row['MS SKOR'])
-    if ht_ft in ['1/2', '2/1']:
-        return 2
-    if ht_ft in ['1/X', '2/X']:
-        return 1
-    return 0
-
-
-@st.cache_data(show_spinner=False)
 def load_data():
     try:
         try:
@@ -109,44 +117,143 @@ def load_data():
         return None
 
 
+@st.cache_resource(show_spinner=False)
+def load_prepared():
+    """Veriyi bir kez yükler ve tüm ağır hesapları (skor ayrıştırma, HT/FT, öncelik) bir kez yapar."""
+    df_all = load_data()
+    if df_all is None:
+        return None
+
+    df = df_all.copy()
+    cols = df.columns
+
+    kolon = {
+        'ms1': find_odd_column(cols, ['MS1']),
+        'msx': find_odd_column(cols, ['MSX']),
+        'ms2': find_odd_column(cols, ['MS2']),
+        'iy1': find_odd_column(cols, ['IY1']),
+        'iyx': find_odd_column(cols, ['IYX']),
+        'iy2': find_odd_column(cols, ['IY2']),
+        'y2_1': find_odd_column(cols, ['2Y1', '2IY1', 'IY21']),
+        'y2_x': find_odd_column(cols, ['2YX', '2IYX', 'IY2X']),
+        'y2_2': find_odd_column(cols, ['2Y2', '2IY2', 'IY22']),
+        'kg_var': find_kg_var_column(cols),
+    }
+
+    # Oranlar: sayıya çevir, 0 / '-' / boş => NaN (oran yok demek)
+    for c in set(v for v in kolon.values() if v):
+        df[c] = to_num(df[c])
+        df[c] = df[c].where(df[c] > 0)
+
+    # Skorlar: sadece geçerli "a-b" formatındakileri tut
+    for kaynak, on in [('İY SKOR', 'iy'), ('MS SKOR', 'ms')]:
+        ex = df[kaynak].astype(str).str.extract(r'^\s*(\d+)\s*-\s*(\d+)\s*$')
+        df[f'{on}_e'] = pd.to_numeric(ex[0], errors='coerce')
+        df[f'{on}_d'] = pd.to_numeric(ex[1], errors='coerce')
+
+    # ÖNEMLİ: Sadece SKORU olmayan satırları at. Oranı eksik olan satırları (ör. MS1 boş olan
+    # ağır favori maçları) ATMIYORUZ; zaten kullanıcı o oranı girdiyse filtrede elenirler.
+    df = df.dropna(subset=['iy_e', 'iy_d', 'ms_e', 'ms_d']).copy()
+    for c in ['iy_e', 'iy_d', 'ms_e', 'ms_d']:
+        df[c] = df[c].astype(int)
+
+    df['iy_toplam'] = df['iy_e'] + df['iy_d']
+    df['ms_toplam'] = df['ms_e'] + df['ms_d']
+    df['kg_var'] = (df['ms_e'] > 0) & (df['ms_d'] > 0)
+
+    iy_kg = (df['iy_e'] > 0) & (df['iy_d'] > 0)
+    y2_e = df['ms_e'] - df['iy_e']
+    y2_d = df['ms_d'] - df['iy_d']
+    df['her_iki_yari_kg_var'] = iy_kg & (y2_e > 0) & (y2_d > 0)
+
+    ht = np.where(df['iy_e'] > df['iy_d'], '1', np.where(df['iy_d'] > df['iy_e'], '2', 'X'))
+    ft = np.where(df['ms_e'] > df['ms_d'], '1', np.where(df['ms_d'] > df['ms_e'], '2', 'X'))
+    df['HT/FT'] = pd.Series(ht, index=df.index) + '/' + pd.Series(ft, index=df.index)
+
+    # Sürpriz önceliği: 1/2 ve 2/1 => 2, 1/X ve 2/X => 1, diğerleri => 0
+    df['oncelik_skoru'] = df['HT/FT'].map({'1/2': 2, '2/1': 2, '1/X': 1, '2/X': 1}).fillna(0).astype(int)
+
+    lig_kolonu = None
+    for col in ['ÜLKE / LİG', 'ÜLKE/LİG', 'LİG', 'LIG', 'Lig', 'Lig Adı']:
+        if col in df.columns:
+            lig_kolonu = col
+            break
+    if lig_kolonu:
+        df[lig_kolonu] = df[lig_kolonu].astype(str).str.strip()
+
+    return df_all, df, kolon, lig_kolonu
+
+
+def benzer_maclari_bul(df, kriterler, limit, otomatik_mod, sabit_tol, tumunu_goster):
+    """
+    kriterler: [(sütun_adı, girilen_oran), ...]  (sadece dolu girilen oranlar)
+
+    Mantık (Excel formülüyle aynı):
+      - Her girilen oran için satırdaki değer girilen ± tolerans aralığında olmalı (VE).
+      - Boş bırakılan oran filtreye girmez.
+    Sıralama:
+      1) Önce havuz = tolerans içindeki maçlar
+      2) Havuzdan GERÇEK olarak en yakın N maç seçilir (göreceli mesafe ile)
+      3) Seçilen N maç içinde sürprizler (1/2, 2/1, 1/X, 2/X) üste alınır
+    """
+    cols = [c for c, _ in kriterler]
+    d = df[df[cols].notna().all(axis=1)].copy()
+    if d.empty:
+        return d, "", "⚠️ Girilen oranların hepsini içeren maç bulunamadı (bazı sütunlar boş olabilir)."
+
+    farklar = pd.concat([(d[c] - v).abs() for c, v in kriterler], axis=1)
+    d['MaxFark'] = farklar.max(axis=1)  # Excel'deki ± tolerans kontrolü için
+    # Göreceli mesafe: 1.22'deki 0.05 sapma ile 17.15'teki 0.05 sapma aynı ağırlıkta sayılmaz
+    d['Mesafe'] = np.sqrt(sum(((d[c] - v) / v) ** 2 for c, v in kriterler) / len(kriterler))
+
+    if otomatik_mod:
+        kullanilan = TOL_ADIMLARI[-1]
+        for t in TOL_ADIMLARI:
+            if (d['MaxFark'] <= t + 1e-9).sum() >= limit:
+                kullanilan = t
+                break
+    else:
+        kullanilan = sabit_tol
+
+    havuz = d[d['MaxFark'] <= kullanilan + 1e-9]
+    mod_adi = "🤖 AI Modu" if otomatik_mod else "🎯 Standart Mod"
+
+    if not havuz.empty:
+        secilen = havuz if tumunu_goster else havuz.nsmallest(limit, 'Mesafe')
+        info = (f"{mod_adi}: tüm oranlar ±{kullanilan} içinde {len(havuz)} maç bulundu. "
+                + ("Hepsi listeleniyor." if tumunu_goster else f"En yakın {len(secilen)} tanesi listeleniyor.")
+                + " Sürprizler üstte.")
+        warn = ""
+    else:
+        secilen = d.nsmallest(limit, 'Mesafe')
+        info = ""
+        warn = (f"⚠️ ±{kullanilan} aralığında hiç maç yok. Tolerans dışında, mesafe olarak en yakın "
+                f"{len(secilen)} maç listeleniyor (sürpriz sırası sadece bu liste içinde uygulandı).")
+
+    secilen = secilen.sort_values(by=['oncelik_skoru', 'Mesafe'], ascending=[False, True])
+    return secilen, info, warn
+
+
+# ----------------------------------------------------------------------------
+# Arayüz
+# ----------------------------------------------------------------------------
 st.markdown("<h2 style='text-align: center; color: #38bdf8; font-size: 18px; margin-bottom: 8px;'>⚽ ORAN ANALİZ VE AKILLI PATTERN MOTORU</h2>", unsafe_allow_html=True)
 
 with st.spinner("📊 Tüm veritabanı (geçmiş sezonlar dahil) yükleniyor..."):
-    df_all = load_data()
+    prepared = load_prepared()
 
-if df_all is None:
+if prepared is None:
     st.error("❌ Excel verisi yüklenemedi! Lütfen dosya yolunu kontrol edin.")
     st.stop()
 
-df_calc_base = df_all.copy()
-df_calc_base['MS1'] = pd.to_numeric(df_calc_base['MS1'], errors='coerce')
-df_calc_base['MSX'] = pd.to_numeric(df_calc_base['MSX'], errors='coerce')
-df_calc_base['MS2'] = pd.to_numeric(df_calc_base['MS2'], errors='coerce')
+df_all, df_clean, kolon, lig_kolonu = prepared
 
-iy1_col = find_odd_column(df_calc_base.columns, ['IY1'])
-iyx_col = find_odd_column(df_calc_base.columns, ['IYX'])
-iy2_col = find_odd_column(df_calc_base.columns, ['IY2'])
-
-y2_1_col = find_odd_column(df_calc_base.columns, ['2Y1', '2IY1', 'IY21'])
-y2_x_col = find_odd_column(df_calc_base.columns, ['2YX', '2IYX', 'IY2X'])
-y2_2_col = find_odd_column(df_calc_base.columns, ['2Y2', '2IY2', 'IY22'])
-
-kg_var_col = find_kg_var_column(df_calc_base.columns)
-
-for c in [iy1_col, iyx_col, iy2_col, y2_1_col, y2_x_col, y2_2_col, kg_var_col]:
-    if c:
-        df_calc_base[c] = pd.to_numeric(df_calc_base[c], errors='coerce')
-
-df_clean = df_calc_base.dropna(subset=['MS1', 'MSX', 'MS2', 'İY SKOR', 'MS SKOR']).copy()
-
-lig_kolonu = None
-for col in ['ÜLKE / LİG', 'ÜLKE/LİG', 'LİG', 'LIG', 'Lig', 'Lig Adı']:
-    if col in df_clean.columns:
-        lig_kolonu = col
-        break
+with st.expander("🛠 Veri kontrolü (algılanan sütunlar)"):
+    st.write(f"Toplam satır: {len(df_all)} | Skoru geçerli satır: {len(df_clean)}")
+    st.write({k: (str(v) if v else "❌ BULUNAMADI") for k, v in kolon.items()})
+    st.caption("Burada ❌ görünen bir oran kutusuna değer girersen o oran filtreye katılmaz.")
 
 if lig_kolonu:
-    df_clean[lig_kolonu] = df_clean[lig_kolonu].astype(str).str.strip()
     tum_ligler = sorted(df_clean[lig_kolonu].dropna().unique().tolist())
 
     st.markdown("### 🏆 Lig Filtreleme")
@@ -171,18 +278,18 @@ mac_adi_input = st.text_input("Maç Adını Yazın", value="", placeholder="Örn
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>🎯 MAÇ SONUCU (MS) ORANLARI</p>", unsafe_allow_html=True)
 col1, col2, col3 = st.columns(3)
 with col1:
-    ms1_input = st.text_input("MS 1", value="1.67")
+    ms1_input = st.text_input("MS 1", value="")
 with col2:
-    msx_input = st.text_input("MS X", value="3.03")
+    msx_input = st.text_input("MS X", value="")
 with col3:
-    ms2_input = st.text_input("MS 2", value="3.91")
+    ms2_input = st.text_input("MS 2", value="")
 
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>⚡ İLK YARI (İY) ORANLARI (Boş bırakılabilir)</p>", unsafe_allow_html=True)
 col4, col5, col6 = st.columns(3)
 with col4:
-    iy1_input = st.text_input("İY 1", value="2.28")
+    iy1_input = st.text_input("İY 1", value="")
 with col5:
-    iyx_input = st.text_input("İY X", value="1.88")
+    iyx_input = st.text_input("İY X", value="")
 with col6:
     iy2_input = st.text_input("İY 2", value="")
 
@@ -200,121 +307,58 @@ kg_var_input = st.text_input("KG VAR", value="")
 
 liste_limiti = st.selectbox("🔢 Listelenecek Maç Sayısı", options=[20, 30, 50], index=0)
 otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
+tol_input = 0.5
+if not otomatik_mod:
+    tol_input = st.number_input("Tolerans (±) — Excel'deki C2 hücresi", min_value=0.01, max_value=5.0, value=0.5, step=0.05)
 tumunu_goster = st.checkbox("📋 Bulunan tüm maçları listede göster (Sınır olmasın)", value=False)
 btn_analiz = st.button("ANALİZ ET 🚀", use_container_width=True, type="primary")
 
 if btn_analiz:
+    def _f(txt):
+        txt = txt.strip().replace(',', '.')
+        return float(txt) if txt else 0.0
+
     try:
-        ms1_v = float(ms1_input.strip().replace(',', '.')) if ms1_input.strip() else 0.0
-        msx_v = float(msx_input.strip().replace(',', '.')) if msx_input.strip() else 0.0
-        ms2_v = float(ms2_input.strip().replace(',', '.')) if ms2_input.strip() else 0.0
-        iy1_v = float(iy1_input.strip().replace(',', '.')) if iy1_input.strip() else 0.0
-        iyx_v = float(iyx_input.strip().replace(',', '.')) if iyx_input.strip() else 0.0
-        iy2_v = float(iy2_input.strip().replace(',', '.')) if iy2_input.strip() else 0.0
-        y2_1_v = float(y2_1_input.strip().replace(',', '.')) if y2_1_input.strip() else 0.0
-        y2_x_v = float(y2_x_input.strip().replace(',', '.')) if y2_x_input.strip() else 0.0
-        y2_2_v = float(y2_2_input.strip().replace(',', '.')) if y2_2_input.strip() else 0.0
-        kg_var_v = float(kg_var_input.strip().replace(',', '.')) if kg_var_input.strip() else 0.0
+        girdiler = [
+            ('ms1', 'MS1', _f(ms1_input)), ('msx', 'MSX', _f(msx_input)), ('ms2', 'MS2', _f(ms2_input)),
+            ('iy1', 'İY1', _f(iy1_input)), ('iyx', 'İYX', _f(iyx_input)), ('iy2', 'İY2', _f(iy2_input)),
+            ('y2_1', '2Y1', _f(y2_1_input)), ('y2_x', '2YX', _f(y2_x_input)), ('y2_2', '2Y2', _f(y2_2_input)),
+            ('kg_var', 'KG VAR', _f(kg_var_input)),
+        ]
     except ValueError:
         st.error("Lütfen tüm değerleri geçerli sayı olarak girin!")
         st.stop()
 
-    df_calc = df_analysis.copy()
-
-    fark_ms1 = (df_calc['MS1'] - ms1_v) ** 2 if ms1_v > 0 else 0
-    fark_msx = (df_calc['MSX'] - msx_v) ** 2 if msx_v > 0 else 0
-    fark_ms2 = (df_calc['MS2'] - ms2_v) ** 2 if ms2_v > 0 else 0
-
-    fark_iy1 = (df_calc[iy1_col] - iy1_v) ** 2 if (iy1_col and iy1_v > 0) else 0
-    fark_iyx = (df_calc[iyx_col] - iyx_v) ** 2 if (iyx_col and iyx_v > 0) else 0
-    fark_iy2 = (df_calc[iy2_col] - iy2_v) ** 2 if (iy2_col and iy2_v > 0) else 0
-
-    fark_2y1 = (df_calc[y2_1_col] - y2_1_v) ** 2 if (y2_1_col and y2_1_v > 0) else 0
-    fark_2yx = (df_calc[y2_x_col] - y2_x_v) ** 2 if (y2_x_col and y2_x_v > 0) else 0
-    fark_2y2 = (df_calc[y2_2_col] - y2_2_v) ** 2 if (y2_2_col and y2_2_v > 0) else 0
-
-    fark_kg_var = (df_calc[kg_var_col] - kg_var_v) ** 2 if (kg_var_col and kg_var_v > 0) else 0
-
-    df_calc['Mesafe'] = np.sqrt(
-        fark_ms1 + fark_msx + fark_ms2 +
-        fark_iy1 + fark_iyx + fark_iy2 +
-        fark_2y1 + fark_2yx + fark_2y2 +
-        fark_kg_var
-    )
-
-    df_calc['oncelik_skoru'] = df_calc.apply(otomatik_oncelik_skoru, axis=1)
-
-    info_msg = ""
-    warn_msg = ""
-    secilen_limit = int(liste_limiti)
-
-    if otomatik_mod:
-        secilen_tol = 0.02
-        filtre = pd.Series(True, index=df_calc.index)
-
-        for t in [0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.20]:
-            temp_filtre = pd.Series(True, index=df_calc.index)
-            if ms1_v > 0:
-                temp_filtre &= (df_calc['MS1'] >= ms1_v - t) & (df_calc['MS1'] <= ms1_v + t)
-            if msx_v > 0:
-                temp_filtre &= (df_calc['MSX'] >= msx_v - t) & (df_calc['MSX'] <= msx_v + t)
-            if ms2_v > 0:
-                temp_filtre &= (df_calc['MS2'] >= ms2_v - t) & (df_calc['MS2'] <= ms2_v + t)
-            if iy1_col and iy1_v > 0:
-                temp_filtre &= (df_calc[iy1_col] >= iy1_v - t) & (df_calc[iy1_col] <= iy1_v + t)
-            if iyx_col and iyx_v > 0:
-                temp_filtre &= (df_calc[iyx_col] >= iyx_v - t) & (df_calc[iyx_col] <= iyx_v + t)
-            if iy2_col and iy2_v > 0:
-                temp_filtre &= (df_calc[iy2_col] >= iy2_v - t) & (df_calc[iy2_col] <= iy2_v + t)
-            if y2_1_col and y2_1_v > 0:
-                temp_filtre &= (df_calc[y2_1_col] >= y2_1_v - t) & (df_calc[y2_1_col] <= y2_1_v + t)
-            if y2_x_col and y2_x_v > 0:
-                temp_filtre &= (df_calc[y2_x_col] >= y2_x_v - t) & (df_calc[y2_x_col] <= y2_x_v + t)
-            if y2_2_col and y2_2_v > 0:
-                temp_filtre &= (df_calc[y2_2_col] >= y2_2_v - t) & (df_calc[y2_2_col] <= y2_2_v + t)
-            if kg_var_col and kg_var_v > 0:
-                temp_filtre &= (df_calc[kg_var_col] >= kg_var_v - t) & (df_calc[kg_var_col] <= kg_var_v + t)
-
-            secilen_tol = t
-            if temp_filtre.sum() >= secilen_limit or t == 0.20:
-                filtre = temp_filtre
-                break
-
-        df_tolerans = df_calc[filtre].copy()
-
-        if not df_tolerans.empty:
-            df_tolerans = df_tolerans.sort_values(
-                by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]
-            ).copy()
-            toplam_bulunan = len(df_tolerans)
-            if tumunu_goster:
-                benzerler = df_tolerans.copy()
-                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. Hepsi listeleniyor."
+    kriterler = []
+    yok_sayilan = []
+    for key, label, v in girdiler:
+        if v > 0:
+            col = kolon.get(key)
+            if col:
+                kriterler.append((col, v))
             else:
-                benzerler = df_tolerans.head(secilen_limit).copy()
-                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {secilen_limit} tanesi listeleniyor."
-        else:
-            warn_msg = "⚠️ Bu aralıkta tam eşleşme bulunamadı, en yakın maçlar listeleniyor."
-            df_sorted_all = df_calc.sort_values(by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]).copy()
-            benzerler = df_sorted_all.copy() if tumunu_goster else df_sorted_all.head(secilen_limit).copy()
+                yok_sayilan.append(label)
+
+    if not kriterler:
+        st.session_state.pop("last_analysis", None)
+        st.warning("Lütfen en az bir oran girin.")
     else:
-        df_sorted_std = df_calc.sort_values(by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]).copy()
-        if tumunu_goster:
-            benzerler = df_sorted_std.copy()
-            info_msg = "🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile tüm maçlar listeleniyor."
-        else:
-            benzerler = df_sorted_std.head(secilen_limit).copy()
-            info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {secilen_limit} maç listeleniyor."
+        benzerler, info_msg, warn_msg = benzer_maclari_bul(
+            df_analysis, kriterler, int(liste_limiti), otomatik_mod, float(tol_input), tumunu_goster
+        )
+        if yok_sayilan:
+            warn_msg = (warn_msg + " " if warn_msg else "") + \
+                f"⚠️ Şu oranlar için Excel'de sütun bulunamadı, filtreye katılmadı: {', '.join(yok_sayilan)}"
 
-    st.session_state["last_analysis"] = {
-        "benzerler": benzerler,
-        "info_msg": info_msg,
-        "warn_msg": warn_msg,
-        "mac_adi": mac_adi_input.strip(),
-    }
+        st.session_state["last_analysis"] = {
+            "benzerler": benzerler,
+            "info_msg": info_msg,
+            "warn_msg": warn_msg,
+            "mac_adi": mac_adi_input.strip(),
+        }
 
 
-if "last_analysis" in st.session_state and not st.session_state["last_analysis"]["benzerler"].empty:
+if "last_analysis" in st.session_state:
     res = st.session_state["last_analysis"]
     benzerler = res["benzerler"].copy()
     mac_adi_kayitli = res["mac_adi"]
@@ -324,27 +368,7 @@ if "last_analysis" in st.session_state and not st.session_state["last_analysis"]
     if res.get("warn_msg"):
         st.warning(res["warn_msg"])
 
-    benzerler[['iy_e', 'iy_d']] = benzerler['İY SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
-    benzerler[['ms_e', 'ms_d']] = benzerler['MS SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
-
-    benzerler['iy_toplam'] = benzerler['iy_e'] + benzerler['iy_d']
-    benzerler['ms_toplam'] = benzerler['ms_e'] + benzerler['ms_d']
-    benzerler['kg_var'] = (benzerler['ms_e'] > 0) & (benzerler['ms_d'] > 0)
-
-    iy_kg_var = (benzerler['iy_e'] > 0) & (benzerler['iy_d'] > 0)
-    ikinci_yari_e = benzerler['ms_e'] - benzerler['iy_e']
-    ikinci_yari_d = benzerler['ms_d'] - benzerler['iy_d']
-    ikinci_yari_kg_var = (ikinci_yari_e > 0) & (ikinci_yari_d > 0)
-
-    benzerler['her_iki_yari_kg_var'] = iy_kg_var & ikinci_yari_kg_var
-
-    def get_ht_ft(row):
-        ht = '1' if row['iy_e'] > row['iy_d'] else ('2' if row['iy_d'] > row['iy_e'] else 'X')
-        ft = '1' if row['ms_e'] > row['ms_d'] else ('2' if row['ms_d'] > row['ms_e'] else 'X')
-        return f"{ht}/{ft}"
-
-    benzerler['HT/FT'] = benzerler.apply(get_ht_ft, axis=1)
-
+if "last_analysis" in st.session_state and not st.session_state["last_analysis"]["benzerler"].empty:
     toplam_mac = len(benzerler)
     iy_05 = round((benzerler['iy_toplam'] >= 1).mean() * 100)
     iy_15 = round((benzerler['iy_toplam'] >= 2).mean() * 100)
@@ -460,10 +484,6 @@ if "last_analysis" in st.session_state and not st.session_state["last_analysis"]
         uyari_mesaji = "✅ PİYASA DENGELİ : Oran Havuzu İstikrarlı Seyrediyor (Ters köşe riski düşük)."
         st.markdown(f'<div class="neon-alert-success">{uyari_mesaji}</div>', unsafe_allow_html=True)
 
-else:
-    if btn_analiz:
-        st.warning("Lütfen analiz için geçerli oranlar girin.")
-
 st.markdown("---")
 st.markdown("<h3 style='color: #38bdf8; font-size: 16px;'>🔍 İki Takım Arasındaki Geçmiş Maçları Listele</h3>", unsafe_allow_html=True)
 st.caption("Aramak istediğin iki takımın adını yaz ve aşağıdaki butona bas, geçmişteki TÜM sezonlarındaki maçlarını orijinal oranları ve skorlarıyla listelesin.")
@@ -480,21 +500,24 @@ if btn_takim_ara:
     if not takim_a or not takim_b:
         st.warning("⚠️ Lütfen her iki takımın adını da eksiksiz girin.")
     else:
+        ev_up = df_all['EV SAHİBİ'].astype(str).str.upper()
+        dep_up = df_all['DEPLASMAN'].astype(str).str.upper()
         kosul_gecmis = (
-            (df_all['EV SAHİBİ'].astype(str).str.upper().str.contains(takim_a, na=False) & df_all['DEPLASMAN'].astype(str).str.upper().str.contains(takim_b, na=False)) |
-            (df_all['EV SAHİBİ'].astype(str).str.upper().str.contains(takim_b, na=False) & df_all['DEPLASMAN'].astype(str).str.upper().str.contains(takim_a, na=False))
+            (ev_up.str.contains(takim_a, na=False, regex=False) & dep_up.str.contains(takim_b, na=False, regex=False)) |
+            (ev_up.str.contains(takim_b, na=False, regex=False) & dep_up.str.contains(takim_a, na=False, regex=False))
         )
         bulunan_gecmis = df_all[kosul_gecmis]
 
         if not bulunan_gecmis.empty:
             st.success(f"🎉 Aralarındaki toplam {len(bulunan_gecmis)} adet geçmiş maç bulundu (Tüm Sezonlar):")
+            lig_kolonu_bul = None
+            for col in ['ÜLKE / LİG', 'ÜLKE/LİG', 'LİG', 'LIG', 'Lig', 'Lig Adı']:
+                if col in df_all.columns:
+                    lig_kolonu_bul = col
+                    break
+
             for _, m in bulunan_gecmis.iterrows():
-                sezon_bilgi = str(m.get('SEZON', ''))
-                lig_kolonu_bul = None
-                for col in ['ÜLKE / LİG', 'ÜLKE/LİG', 'LİG', 'LIG', 'Lig', 'Lig Adı']:
-                    if col in df_all.columns:
-                        lig_kolonu_bul = col
-                        break
+                sezon_bilgi = str(m.get('SEZON', m.get('HAFTA', '')))
                 lig_bilgi = str(m.get(lig_kolonu_bul, '')) if lig_kolonu_bul else ''
 
                 ev_sahibi = str(m['EV SAHİBİ'])
@@ -517,13 +540,8 @@ if btn_takim_ara:
                 if ms_skor_str == 'nan' or not ms_skor_str.strip():
                     ms_skor_str = "0-0"
 
-                try:
-                    iy_p = iy_skor_str.strip().split('-')
-                    ms_p = ms_skor_str.strip().split('-')
-                    iy_e, iy_d = int(iy_p[0]), int(iy_p[1])
-                    ms_e, ms_d = int(ms_p[0]), int(ms_p[1])
-                except Exception:
-                    iy_e, iy_d, ms_e, ms_d = 0, 0, 0, 0
+                iy_e, iy_d = skor_ayir(iy_skor_str)
+                ms_e, ms_d = skor_ayir(ms_skor_str)
 
                 ht_val = '1' if iy_e > iy_d else ('2' if iy_d > iy_e else 'X')
                 ft_val = '1' if ms_e > ms_d else ('2' if ms_d > ms_e else 'X')
