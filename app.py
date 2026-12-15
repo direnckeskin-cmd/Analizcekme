@@ -95,7 +95,7 @@ def ht_ft_from_scores(iy_skor, ms_skor):
 
 
 def build_band_mask(df_analysis, field_map, tol):
-    """Dolu girilen tüm oran kutuları için [val - tol, val + tol] tam kesişim maskesi üretir."""
+    """Dolu girilen oran kutuları için [val - tol, val + tol] kesişim maskesi üretir."""
     maske = pd.Series(True, index=df_analysis.index)
     active_count = 0
     for col_name, val in field_map.items():
@@ -121,18 +121,14 @@ def build_partial_match_score(df_analysis, field_map, tol):
 
 
 def auto_tolerance_candidates():
-    """Dardan başlayıp adım adım açılan tolerans aday listesi üretir."""
-    return [
-        0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20,
-        0.25, 0.35, 0.50, 0.75, 1.00, 1.50, 2.00
-    ]
+    """Akıllı Tolerans için adım adım açılan tolerans aday listesi."""
+    return [0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.00, 1.50, 2.00]
 
 
 def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, akilli_tolerans):
     """
-    - Boş kutular filtre dışı kalır, dolu kutuların tamamı tolerans aralığında olmalıdır.
-    - Akıllı Tolerans açıksa dar toleranstan başlayıp hedef maç sayısına ulaştığı noktada kendi ayarlar.
-    - 1/2 ve 2/1 dönüşler en üste dizilir, altında oran yakınlığına (Mesafe) göre sıralanır.
+    - Akıllı Tolerans açıksa havuzda yeterli eşleşme ve dönüş (1/2, 2/1) yakalayana kadar toleransı ayarlar.
+    - 1/2 ve 2/1 dönüşler en üste dizilir, altında diğer maçlar oran yakınlığına göre sıralanır.
     """
     limit_sayi = max(int(secilen_limit), 1)
     hedef_adet = 999999 if tumunu_goster else limit_sayi
@@ -140,9 +136,9 @@ def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, ak
     if akilli_tolerans:
         adaylar = auto_tolerance_candidates()
         en_iyi_maske = None
-        en_iyi_sayi = -1
-        en_iyi_tol = adaylar[0]
-        aktif_tol = adaylar[0]
+        en_iyi_skor = (-1, -1)
+        en_iyi_tol = adaylar[-1]
+        aktif_tol = adaylar[-1]
         maske = pd.Series(False, index=df_analysis.index)
 
         for t in adaylar:
@@ -152,13 +148,22 @@ def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, ak
                 en_iyi_tol = t
                 break
 
-            uygun_sayi = int(temp_maske.sum())
-            if uygun_sayi > en_iyi_sayi:
-                en_iyi_sayi = uygun_sayi
+            uygun_df = df_analysis[temp_maske]
+            uygun_sayi = len(uygun_df)
+            if uygun_sayi > 0:
+                ht_temp = uygun_df.apply(lambda r: ht_ft_from_scores(r['İY SKOR'], r['MS SKOR']), axis=1)
+                donus_sayi = int(ht_temp.isin(['1/2', '2/1']).sum())
+            else:
+                donus_sayi = 0
+
+            # Hem yeterli maç havuzu hem dönüş yoğunluğu açısından en dengeli adımı seç
+            skor_tuple = (min(uygun_sayi, max(hedef_adet * 3, 60)), donus_sayi)
+            if skor_tuple >= en_iyi_skor:
+                en_iyi_skor = skor_tuple
                 en_iyi_maske = temp_maske
                 en_iyi_tol = t
 
-            if uygun_sayi >= hedef_adet:
+            if uygun_sayi >= max(hedef_adet * 2, 40) and donus_sayi >= min(limit_sayi, 12):
                 maske = temp_maske
                 aktif_tol = t
                 break
