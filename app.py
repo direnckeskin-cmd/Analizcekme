@@ -41,7 +41,6 @@ st.markdown("""
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_PATH = os.path.join(BASE_DIR, "ORAN ANALİZ TABLOSU.xlsb")
-LISTE_LIMITI = 20
 
 
 def find_odd_column(columns, patterns):
@@ -86,6 +85,16 @@ def ht_ft_from_scores(iy_skor, ms_skor):
     h = '1' if e_iy > d_iy else ('2' if d_iy > e_iy else 'X')
     f = '1' if e_ms > d_ms else ('2' if d_ms > e_ms else 'X')
     return f"{h}/{f}"
+
+
+def otomatik_oncelik_skoru(row):
+    """1/2 ve 2/1 için 2, 1/X ve 2/X için 1, diğerleri için 0 döndürür."""
+    ht_ft = ht_ft_from_scores(row['İY SKOR'], row['MS SKOR'])
+    if ht_ft in ['1/2', '2/1']:
+        return 2
+    if ht_ft in ['1/X', '2/X']:
+        return 1
+    return 0
 
 
 @st.cache_data(show_spinner=False)
@@ -189,6 +198,7 @@ with col9:
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR) ORANI (Boş bırakılabilir)</p>", unsafe_allow_html=True)
 kg_var_input = st.text_input("KG VAR", value="")
 
+liste_limiti = st.selectbox("🔢 Listelenecek Maç Sayısı", options=[20, 30, 50], index=0)
 otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
 tumunu_goster = st.checkbox("📋 Bulunan tüm maçları listede göster (Sınır olmasın)", value=False)
 btn_analiz = st.button("ANALİZ ET 🚀", use_container_width=True, type="primary")
@@ -232,13 +242,11 @@ if btn_analiz:
         fark_kg_var
     )
 
-    df_calc['is_surpriz'] = df_calc.apply(
-        lambda r: 1 if ht_ft_from_scores(r['İY SKOR'], r['MS SKOR']) in ['1/2', '2/1'] else 0,
-        axis=1
-    )
+    df_calc['oncelik_skoru'] = df_calc.apply(otomatik_oncelik_skoru, axis=1)
 
     info_msg = ""
     warn_msg = ""
+    secilen_limit = int(liste_limiti)
 
     if otomatik_mod:
         secilen_tol = 0.02
@@ -268,7 +276,7 @@ if btn_analiz:
                 temp_filtre &= (df_calc[kg_var_col] >= kg_var_v - t) & (df_calc[kg_var_col] <= kg_var_v + t)
 
             secilen_tol = t
-            if temp_filtre.sum() >= LISTE_LIMITI or t == 0.20:
+            if temp_filtre.sum() >= secilen_limit or t == 0.20:
                 filtre = temp_filtre
                 break
 
@@ -276,27 +284,27 @@ if btn_analiz:
 
         if not df_tolerans.empty:
             df_tolerans = df_tolerans.sort_values(
-                by=['is_surpriz', 'Mesafe'], ascending=[False, True]
+                by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]
             ).copy()
             toplam_bulunan = len(df_tolerans)
             if tumunu_goster:
                 benzerler = df_tolerans.copy()
                 info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. Hepsi listeleniyor."
             else:
-                benzerler = df_tolerans.head(LISTE_LIMITI).copy()
-                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {LISTE_LIMITI} tanesi listeleniyor."
+                benzerler = df_tolerans.head(secilen_limit).copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {secilen_limit} tanesi listeleniyor."
         else:
             warn_msg = "⚠️ Bu aralıkta tam eşleşme bulunamadı, en yakın maçlar listeleniyor."
-            df_sorted_all = df_calc.sort_values(by=['is_surpriz', 'Mesafe'], ascending=[False, True]).copy()
-            benzerler = df_sorted_all.copy() if tumunu_goster else df_sorted_all.head(LISTE_LIMITI).copy()
+            df_sorted_all = df_calc.sort_values(by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]).copy()
+            benzerler = df_sorted_all.copy() if tumunu_goster else df_sorted_all.head(secilen_limit).copy()
     else:
-        df_sorted_std = df_calc.sort_values(by=['is_surpriz', 'Mesafe'], ascending=[False, True]).copy()
+        df_sorted_std = df_calc.sort_values(by=['oncelik_skoru', 'Mesafe'], ascending=[False, True]).copy()
         if tumunu_goster:
             benzerler = df_sorted_std.copy()
             info_msg = "🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile tüm maçlar listeleniyor."
         else:
-            benzerler = df_sorted_std.head(LISTE_LIMITI).copy()
-            info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {LISTE_LIMITI} maç listeleniyor."
+            benzerler = df_sorted_std.head(secilen_limit).copy()
+            info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {secilen_limit} maç listeleniyor."
 
     st.session_state["last_analysis"] = {
         "benzerler": benzerler,
@@ -413,6 +421,8 @@ if "last_analysis" in st.session_state and not st.session_state["last_analysis"]
         if is_donus:
             donus_sayisi += 1
             ht_ft_disp = f"{ht_ft} 🔥"
+        elif is_1x or is_2x:
+            ht_ft_disp = f"{ht_ft} ⚡"
         else:
             ht_ft_disp = ht_ft
 
