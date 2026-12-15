@@ -12,6 +12,7 @@ st.markdown("""
     <style>
     .stApp { background-color: #0b0f19; color: #e2e8f0; }
     .stat-card { background-color: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; font-family: sans-serif; font-size: 11px; box-shadow: 0 2px 4px rgba(0,0,0,0.3); }
+    .ai-box { background: linear-gradient(135deg, #0f172a 0%, #111827 100%); border: 1px solid #38bdf8; border-radius: 8px; padding: 10px 12px; margin: 6px 0 8px 0; font-size: 11.5px; line-height: 1.45; box-shadow: 0 0 10px rgba(56, 189, 248, 0.18); }
     .neon-alert-danger {
         background: linear-gradient(135deg, #500 0%, #200 100%);
         color: #ffdd57;
@@ -43,19 +44,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_PATH = os.path.join(BASE_DIR, "ORAN ANALİZ TABLOSU.xlsb")
 
 
-def norm_col_name(col):
-    return re.sub(r'[^A-Z0-9]', '', str(col).upper().replace('İ', 'I'))
-
-
 def find_odd_column(columns, patterns):
     """Sütun adlarını normalize edip verilen desenlere uyan ilk sütunu döndürür."""
-    for pat in patterns:
-        for col in columns:
-            if norm_col_name(col) == pat:
-                return col
-    for pat in patterns:
-        for col in columns:
-            if pat in norm_col_name(col):
+    for col in columns:
+        norm = re.sub(r'[^A-Z0-9]', '', str(col).upper().replace('İ', 'I'))
+        for pat in patterns:
+            if pat in norm:
                 return col
     return None
 
@@ -64,7 +58,7 @@ def find_kg_var_column(columns):
     """Karşılıklı Gol (KG) bloğundaki VAR sütununu döndürür."""
     cols_list = list(columns)
     for col in cols_list:
-        norm = norm_col_name(col)
+        norm = re.sub(r'[^A-Z0-9]', '', str(col).upper().replace('İ', 'I'))
         if ('KARSILIKLI' in norm or 'KG' in norm) and 'VAR' in norm and 'YARI' not in norm and '1Y' not in norm and '2Y' not in norm:
             return col
 
@@ -86,143 +80,148 @@ def skor_ayir(s):
         return 0, 0
 
 
-def ht_ft_from_scores(iy_skor, ms_skor):
-    e_iy, d_iy = skor_ayir(iy_skor)
-    e_ms, d_ms = skor_ayir(ms_skor)
-    h = '1' if e_iy > d_iy else ('2' if d_iy > e_iy else 'X')
-    f = '1' if e_ms > d_ms else ('2' if d_ms > e_ms else 'X')
-    return f"{h}/{f}"
+def split_match_title(title_text):
+    """'Takım A - Takım B' veya 'Takım A vs Takım B' ifadesinden iki takımı ayırır."""
+    if not title_text or not title_text.strip():
+        return "", ""
+    parts = re.split(r'\s+-\s+|\s+VS\s+|\s+–\s+', title_text.strip(), maxsplit=1, flags=re.IGNORECASE)
+    if len(parts) == 2:
+        return parts[0].strip().upper(), parts[1].strip().upper()
+    return "", ""
 
 
-def build_band_mask(df_analysis, field_map, tol):
-    """Dolu girilen oran kutuları için [val - tol, val + tol] kesişim maskesi üretir."""
-    maske = pd.Series(True, index=df_analysis.index)
-    active_count = 0
-    for col_name, val in field_map.items():
-        if col_name and val is not None and col_name in df_analysis.columns:
-            seri = pd.to_numeric(df_analysis[col_name], errors='coerce')
-            if seri.notna().sum() == 0:
-                continue
-            active_count += 1
-            maske &= seri.notna() & (seri >= val - tol) & (seri <= val + tol)
-    return maske, active_count
+def get_team_last_n_form(df_source, team_name, n=5):
+    """Veritabanından bir takımın son n maçını (ev/deplasman) çıkarıp form özeti üretir."""
+    if not team_name:
+        return None
 
+    t_up = team_name.strip().upper()
+    ev_col = df_source['EV SAHİBİ'].astype(str).str.upper()
+    dep_col = df_source['DEPLASMAN'].astype(str).str.upper()
+    sub = df_source[ev_col.str.contains(re.escape(t_up), na=False) | dep_col.str.contains(re.escape(t_up), na=False)]
 
-def build_partial_match_score(df_analysis, field_map, tol):
-    """Tam kesişim çıkmadığında kaç dolu oranın [val - tol, val + tol] bandına girdiğini sayar."""
-    puan = pd.Series(0, index=df_analysis.index, dtype=int)
-    for col_name, val in field_map.items():
-        if col_name and val is not None and col_name in df_analysis.columns:
-            seri = pd.to_numeric(df_analysis[col_name], errors='coerce')
-            if seri.notna().sum() == 0:
-                continue
-            puan += (seri.notna() & (seri >= val - tol) & (seri <= val + tol)).astype(int)
-    return puan
+    if sub.empty:
+        return None
 
+    last_n = sub.tail(n)
+    results = []
+    gf_list, ga_list = [], []
+    kg_cnt, over25_cnt = 0, 0
 
-def auto_tolerance_candidates():
-    """Akıllı Tolerans için adım adım açılan tolerans aday listesi."""
-    return [0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.00, 1.50, 2.00]
+    for _, r in last_n.iterrows():
+        is_home = t_up in str(r.get('EV SAHİBİ', '')).upper()
+        ms_e, ms_d = skor_ayir(r.get('MS SKOR', '0-0'))
+        gf = ms_e if is_home else ms_d
+        ga = ms_d if is_home else ms_e
+        gf_list.append(gf)
+        ga_list.append(ga)
 
-
-def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, akilli_tolerans):
-    """
-    - Akıllı Tolerans açıksa havuzda yeterli eşleşme ve dönüş (1/2, 2/1) yakalayana kadar toleransı ayarlar.
-    - 1/2 ve 2/1 dönüşler en üste dizilir, altında diğer maçlar oran yakınlığına göre sıralanır.
-    """
-    limit_sayi = max(int(secilen_limit), 1)
-    hedef_adet = 999999 if tumunu_goster else limit_sayi
-
-    if akilli_tolerans:
-        adaylar = auto_tolerance_candidates()
-        en_iyi_maske = None
-        en_iyi_skor = (-1, -1)
-        en_iyi_tol = adaylar[-1]
-        aktif_tol = adaylar[-1]
-        maske = pd.Series(False, index=df_analysis.index)
-
-        for t in adaylar:
-            temp_maske, active_count = build_band_mask(df_analysis, field_map, t)
-            if active_count == 0:
-                en_iyi_maske = temp_maske
-                en_iyi_tol = t
-                break
-
-            uygun_df = df_analysis[temp_maske]
-            uygun_sayi = len(uygun_df)
-            if uygun_sayi > 0:
-                ht_temp = uygun_df.apply(lambda r: ht_ft_from_scores(r['İY SKOR'], r['MS SKOR']), axis=1)
-                donus_sayi = int(ht_temp.isin(['1/2', '2/1']).sum())
-            else:
-                donus_sayi = 0
-
-            # Hem yeterli maç havuzu hem dönüş yoğunluğu açısından en dengeli adımı seç
-            skor_tuple = (min(uygun_sayi, max(hedef_adet * 3, 60)), donus_sayi)
-            if skor_tuple >= en_iyi_skor:
-                en_iyi_skor = skor_tuple
-                en_iyi_maske = temp_maske
-                en_iyi_tol = t
-
-            if uygun_sayi >= max(hedef_adet * 2, 40) and donus_sayi >= min(limit_sayi, 12):
-                maske = temp_maske
-                aktif_tol = t
-                break
+        if gf > ga:
+            results.append("G")
+        elif gf < ga:
+            results.append("M")
         else:
-            maske = en_iyi_maske if en_iyi_maske is not None else pd.Series(False, index=df_analysis.index)
-            aktif_tol = en_iyi_tol
+            results.append("B")
 
-        _, active_count = build_band_mask(df_analysis, field_map, aktif_tol)
-    else:
-        aktif_tol = 0.50
-        maske, active_count = build_band_mask(df_analysis, field_map, aktif_tol)
+        if ms_e > 0 and ms_d > 0:
+            kg_cnt += 1
+        if (ms_e + ms_d) >= 3:
+            over25_cnt += 1
 
-    filtered = df_analysis[maske].copy()
+    cnt = len(results)
+    return {
+        "takim": team_name.strip().upper(),
+        "mac_sayisi": cnt,
+        "seri": "-".join(results),
+        "galibiyet": results.count("G"),
+        "beraberlik": results.count("B"),
+        "maglubiyet": results.count("M"),
+        "ort_atilan": round(float(np.mean(gf_list)), 2) if gf_list else 0.0,
+        "ort_yenilen": round(float(np.mean(ga_list)), 2) if ga_list else 0.0,
+        "kg_pct": round((kg_cnt / cnt) * 100) if cnt else 0,
+        "over25_pct": round((over25_cnt / cnt) * 100) if cnt else 0,
+    }
 
-    if filtered.empty and active_count > 0:
-        en_genis_tol = 2.00
-        puan_serisi = build_partial_match_score(df_analysis, field_map, en_genis_tol)
-        max_puan = int(puan_serisi.max())
-        if max_puan > 0:
-            esik = max(1, max_puan - 1)
-            filtered = df_analysis[puan_serisi >= esik].copy()
-            filtered['_uyum_puani'] = puan_serisi[puan_serisi >= esik]
-            aktif_tol = en_genis_tol
 
-    if filtered.empty:
-        return filtered, aktif_tol, False
+def build_ai_advisor_summary(pool_stats, top_iy_scores, top_ms_scores, form_a, form_b):
+    """Oran havuzu + son 5 maç formu üzerinden yapay zeka sinyal ve fikir özeti üretir."""
+    notes = []
+    tags = []
 
-    ht_serisi = filtered.apply(lambda r: ht_ft_from_scores(r['İY SKOR'], r['MS SKOR']), axis=1)
-    filtered['_donus_oncelik'] = np.where(ht_serisi.isin(['1/2', '2/1']), 0, 1)
+    kg_v = pool_stats["kg_v"]
+    ms_25 = pool_stats["ms_25"]
+    ms_6plus = pool_stats["ms_6plus_pct"]
+    donus_orani = pool_stats["donus_orani"]
+    donus_sayisi = pool_stats["donus_sayisi"]
 
-    if '_uyum_puani' in filtered.columns:
-        sort_cols = ['_donus_oncelik', '_uyum_puani', 'Mesafe']
-        asc_flags = [True, False, True]
-    elif 'Mesafe' in filtered.columns and active_count > 0:
-        sort_cols = ['_donus_oncelik', 'Mesafe', 'MS1']
-        asc_flags = [True, True, True]
-    else:
-        sort_cols = ['_donus_oncelik', 'MS1']
-        asc_flags = [True, True]
+    if donus_orani >= 15 or donus_sayisi >= 3:
+        tags.append("🔥 TERS KÖŞE (1/2 - 2/1) RADARI")
+        notes.append(f"Oran havuzunda ters köşe oranı %{donus_orani} ({donus_sayisi} maç); ilk yarı-maç sonu kırılmasına dikkat.")
+    elif donus_orani >= 8 or donus_sayisi >= 2:
+        tags.append("⚡ SÜRPRİZ DÖNÜŞ İHTİMALİ")
+        notes.append(f"Havuzda %{donus_orani} ters köşe oranı var; maç içi dönüş senaryosu masada.")
 
-    sorted_df = filtered.sort_values(by=sort_cols, ascending=asc_flags).copy()
-    drop_cols = [c for c in ['_uyum_puani', '_donus_oncelik'] if c in sorted_df.columns]
-    if drop_cols:
-        sorted_df = sorted_df.drop(columns=drop_cols)
+    if ms_6plus >= 15 or (top_ms_scores and any(sk.startswith("3-3") or sk.startswith("4-2") or sk.startswith("2-4") or sk.startswith("3-4") or sk.startswith("4-3") for sk in top_ms_scores.keys())):
+        tags.append("💥 YÜKSEK GOL / 6+ SÜRPRİZ")
+        notes.append(f"Havuzda 6+ gol ihtimali %{ms_6plus} ve açık skor izleri mevcut; yüksek gol senaryosu dikkat çekiyor.")
 
-    if tumunu_goster:
-        return sorted_df, aktif_tol, True
-    return sorted_df.head(limit_sayi).copy(), aktif_tol, True
+    if kg_v >= 70 and ms_25 >= 65:
+        tags.append("🏆 KG VAR + 2.5 ÜST EĞİLİMİ")
+        notes.append(f"Benzer oran havuzunda KG VAR %{kg_v} ve MS 2.5+ %{ms_25} seviyesinde; karşılıklı gol ve tempo öne çıkıyor.")
+    elif kg_v >= 65:
+        tags.append("⚽ KG VAR ÖNE ÇIKIYOR")
+        notes.append(f"Oran havuzunda karşılıklı gol (KG VAR) oranı %{kg_v}.")
+    elif ms_25 <= 35 and kg_v <= 45:
+        tags.append("🛡️ DÜŞÜK GOL / KISIR SENARYO")
+        notes.append(f"Havuzda MS 2.5+ %{ms_25} ve KG VAR %{kg_v}; kontrollü veya az gollü senaryo daha ağırlıklı.")
+
+    skor_onerisi = []
+    if top_iy_scores:
+        iy_top_list = [f"{k} (%{round((v / pool_stats['toplam_mac']) * 100)})" for k, v in list(top_iy_scores.items())[:2]]
+        skor_onerisi.append("İY: " + ", ".join(iy_top_list))
+    if top_ms_scores:
+        ms_top_list = [f"{k} (%{round((v / pool_stats['toplam_mac']) * 100)})" for k, v in list(top_ms_scores.items())[:3]]
+        skor_onerisi.append("MS: " + ", ".join(ms_top_list))
+    if skor_onerisi:
+        notes.append("Havuzda en sık görülen skor kalıpları -> " + " | ".join(skor_onerisi) + ".")
+
+    if form_a and form_b:
+        ort_gol_ikili = round((form_a["ort_atilan"] + form_a["ort_yenilen"] + form_b["ort_atilan"] + form_b["ort_yenilen"]) / 2, 2)
+        ort_kg_ikili = round((form_a["kg_pct"] + form_b["kg_pct"]) / 2)
+        ort_25_ikili = round((form_a["over25_pct"] + form_b["over25_pct"]) / 2)
+
+        notes.append(
+            f"Son 5 Maç Formu -> <b>{form_a['takim']}</b>: [{form_a['seri']}] (Atılan {form_a['ort_atilan']} / Yenilen {form_a['ort_yenilen']}, KG %{form_a['kg_pct']}) | "
+            f"<b>{form_b['takim']}</b>: [{form_b['seri']}] (Atılan {form_b['ort_atilan']} / Yenilen {form_b['ort_yenilen']}, KG %{form_b['kg_pct']})."
+        )
+
+        if ort_kg_ikili >= 65 and ort_25_ikili >= 60:
+            notes.append(f"Form Teyidi: İki takımın son 5 maçında ortak KG VAR ortalaması %{ort_kg_ikili} ve 2.5+ ortalaması %{ort_25_ikili} — son form da açık oyunu destekliyor.")
+        elif ort_kg_ikili <= 35 and ort_25_ikili <= 35:
+            notes.append(f"Form Uyarısı: Son 5 maçta ortak KG VAR %{ort_kg_ikili} ve 2.5+ %{ort_25_ikili}; form grafiği daha temkinli/az gollü bir maç gösteriyor.")
+
+        if kg_v >= 65 and ort_kg_ikili <= 35:
+            notes.append("Çapraz Not: Oran havuzu KG/gol dese de son 5 maç formu kısır; temkinli yaklaşmak faydalı olabilir.")
+        elif kg_v <= 45 and ort_kg_ikili >= 65 and ort_gol_ikili >= 2.8:
+            notes.append("Çapraz Not: Oran havuzu temkinli ama iki takımın son 5 maç gol temposu yüksek; sürpriz gol/KG ihtimaline karşı dikkat.")
+    elif form_a or form_b:
+        f_one = form_a or form_b
+        notes.append(
+            f"Son 5 Maç ({f_one['takim']}): [{f_one['seri']}] — Atılan {f_one['ort_atilan']} / Yenilen {f_one['ort_yenilen']}."
+        )
+
+    if not tags:
+        tags.append("⚖️ DENGELİ SİNYAL")
+        notes.append("Oran havuzu ve metrikler dengeli dağılıyor; belirgin tek yönlü aşırı uç sinyal görünmüyor.")
+
+    return tags, notes
 
 
 @st.cache_data(show_spinner=False)
 def load_data():
-    if not os.path.exists(EXCEL_PATH):
-        return None
     try:
         try:
-            xl = pd.ExcelFile(EXCEL_PATH, engine='pyxlsb')
-            sayfa = next((s for s in xl.sheet_names if s.lower() == 'veri'), xl.sheet_names[0])
-            df = xl.parse(sayfa, header=1)
+            df = pd.read_excel(EXCEL_PATH, engine='pyxlsb', header=1)
         except Exception:
             df = pd.read_excel(EXCEL_PATH, header=1)
         return df
@@ -240,22 +239,13 @@ if df_all is None:
     st.stop()
 
 df_calc_base = df_all.copy()
+df_calc_base['MS1'] = pd.to_numeric(df_calc_base['MS1'], errors='coerce')
+df_calc_base['MSX'] = pd.to_numeric(df_calc_base['MSX'], errors='coerce')
+df_calc_base['MS2'] = pd.to_numeric(df_calc_base['MS2'], errors='coerce')
 
-ms1_col = find_odd_column(df_calc_base.columns, ['MS1']) or 'MS1'
-msx_col = find_odd_column(df_calc_base.columns, ['MSX']) or 'MSX'
-ms2_col = find_odd_column(df_calc_base.columns, ['MS2']) or 'MS2'
-
-for c in [ms1_col, msx_col, ms2_col]:
-    if c in df_calc_base.columns:
-        df_calc_base[c] = pd.to_numeric(df_calc_base[c], errors='coerce')
-
-df_calc_base['MS1'] = df_calc_base[ms1_col] if ms1_col in df_calc_base.columns else np.nan
-df_calc_base['MSX'] = df_calc_base[msx_col] if msx_col in df_calc_base.columns else np.nan
-df_calc_base['MS2'] = df_calc_base[ms2_col] if ms2_col in df_calc_base.columns else np.nan
-
-iy1_col = find_odd_column(df_calc_base.columns, ['IY1', '1Y1', 'IYMS1'])
-iyx_col = find_odd_column(df_calc_base.columns, ['IYX', '1YX', 'IYMSX'])
-iy2_col = find_odd_column(df_calc_base.columns, ['IY2', '1Y2', 'IYMS2'])
+iy1_col = find_odd_column(df_calc_base.columns, ['IY1'])
+iyx_col = find_odd_column(df_calc_base.columns, ['IYX'])
+iy2_col = find_odd_column(df_calc_base.columns, ['IY2'])
 
 y2_1_col = find_odd_column(df_calc_base.columns, ['2Y1', '2IY1', 'IY21'])
 y2_x_col = find_odd_column(df_calc_base.columns, ['2YX', '2IYX', 'IY2X'])
@@ -264,19 +254,10 @@ y2_2_col = find_odd_column(df_calc_base.columns, ['2Y2', '2IY2', 'IY22'])
 kg_var_col = find_kg_var_column(df_calc_base.columns)
 
 for c in [iy1_col, iyx_col, iy2_col, y2_1_col, y2_x_col, y2_2_col, kg_var_col]:
-    if c and c in df_calc_base.columns:
+    if c:
         df_calc_base[c] = pd.to_numeric(df_calc_base[c], errors='coerce')
 
-iy_skor_col = find_odd_column(df_calc_base.columns, ['IYSKOR', 'IY']) if 'İY SKOR' not in df_calc_base.columns else 'İY SKOR'
-ms_skor_col = find_odd_column(df_calc_base.columns, ['MSSKOR', 'MS']) if 'MS SKOR' not in df_calc_base.columns else 'MS SKOR'
-
-if iy_skor_col and iy_skor_col != 'İY SKOR' and iy_skor_col in df_calc_base.columns:
-    df_calc_base['İY SKOR'] = df_calc_base[iy_skor_col]
-if ms_skor_col and ms_skor_col != 'MS SKOR' and ms_skor_col in df_calc_base.columns:
-    df_calc_base['MS SKOR'] = df_calc_base[ms_skor_col]
-
-skor_gereksinimi = [col for col in ['İY SKOR', 'MS SKOR'] if col in df_calc_base.columns]
-df_clean = df_calc_base.dropna(subset=skor_gereksinimi).copy()
+df_clean = df_calc_base.dropna(subset=['MS1', 'MSX', 'MS2', 'İY SKOR', 'MS SKOR']).copy()
 
 lig_kolonu = None
 for col in ['ÜLKE / LİG', 'ÜLKE/LİG', 'LİG', 'LIG', 'Lig', 'Lig Adı']:
@@ -304,8 +285,8 @@ else:
 
 st.markdown("---")
 
-st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>📌 ANALİZ EDİLEN MAÇ (Örn: Lyon)</p>", unsafe_allow_html=True)
-mac_adi_input = st.text_input("Maç Adını Yazın", value="", placeholder="Örn: LYON veya MAN.UTD...")
+st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>📌 ANALİZ EDİLEN MAÇ (Örn: Venezia - Sassuolo)</p>", unsafe_allow_html=True)
+mac_adi_input = st.text_input("Maç Adını Yazın (Örn: Iğdır FK - Ümraniyespor)", value="", placeholder="Takım A - Takım B yazarsan son 5 maç formunu da otomatik çeker...")
 
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin-bottom: 4px;'>🎯 MAÇ SONUCU (MS) ORANLARI</p>", unsafe_allow_html=True)
 col1, col2, col3 = st.columns(3)
@@ -319,9 +300,9 @@ with col3:
 st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>⚡ İLK YARI (İY) ORANLARI (Boş bırakılabilir)</p>", unsafe_allow_html=True)
 col4, col5, col6 = st.columns(3)
 with col4:
-    iy1_input = st.text_input("İY 1", value="")
+    iy1_input = st.text_input("İY 1", value="2.28")
 with col5:
-    iyx_input = st.text_input("İY X", value="")
+    iyx_input = st.text_input("İY X", value="1.88")
 with col6:
     iy2_input = st.text_input("İY 2", value="")
 
@@ -334,222 +315,305 @@ with col8:
 with col9:
     y2_2_input = st.text_input("2Y 2", value="")
 
-st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR)</p>", unsafe_allow_html=True)
+st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR) ORANI (Boş bırakılabilir)</p>", unsafe_allow_html=True)
 kg_var_input = st.text_input("KG VAR", value="")
 
-liste_limiti = int(st.selectbox("🔢 Listelenecek Maç Sayısı", options=[20, 30, 50], index=0))
-akilli_tolerans = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
+otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
+surpriz_oncelik = st.checkbox("🔥 Sürprizleri (1/2 - 2/1) Öne Çek", value=True)
 tumunu_goster = st.checkbox("📋 Bulunan tüm maçları listede göster (Sınır olmasın)", value=False)
+ai_advisor_aktif = st.checkbox("🧠 Yapay Zeka Form & Sinyal Yorumu (Son 5 Maç + Havuz)", value=True)
 btn_analiz = st.button("ANALİZ ET 🚀", use_container_width=True, type="primary")
-
-
-def parse_optional_float(raw_str):
-    s = raw_str.strip().replace(',', '.')
-    if not s:
-        return None
-    return float(s)
-
 
 if btn_analiz:
     try:
-        field_map = {
-            ms1_col: parse_optional_float(ms1_input),
-            msx_col: parse_optional_float(msx_input),
-            ms2_col: parse_optional_float(ms2_input),
-            iy1_col: parse_optional_float(iy1_input),
-            iyx_col: parse_optional_float(iyx_input),
-            iy2_col: parse_optional_float(iy2_input),
-            y2_1_col: parse_optional_float(y2_1_input),
-            y2_x_col: parse_optional_float(y2_x_input),
-            y2_2_col: parse_optional_float(y2_2_input),
-            kg_var_col: parse_optional_float(kg_var_input),
-        }
+        ms1_v = float(ms1_input.strip().replace(',', '.')) if ms1_input.strip() else 0.0
+        msx_v = float(msx_input.strip().replace(',', '.')) if msx_input.strip() else 0.0
+        ms2_v = float(ms2_input.strip().replace(',', '.')) if ms2_input.strip() else 0.0
+        iy1_v = float(iy1_input.strip().replace(',', '.')) if iy1_input.strip() else 0.0
+        iyx_v = float(iyx_input.strip().replace(',', '.')) if iyx_input.strip() else 0.0
+        iy2_v = float(iy2_input.strip().replace(',', '.')) if iy2_input.strip() else 0.0
+        y2_1_v = float(y2_1_input.strip().replace(',', '.')) if y2_1_input.strip() else 0.0
+        y2_x_v = float(y2_x_input.strip().replace(',', '.')) if y2_x_input.strip() else 0.0
+        y2_2_v = float(y2_2_input.strip().replace(',', '.')) if y2_2_input.strip() else 0.0
+        kg_var_v = float(kg_var_input.strip().replace(',', '.')) if kg_var_input.strip() else 0.0
     except ValueError:
-        st.error("Lütfen tüm oran değerlerini geçerli sayı olarak girin!")
+        st.error("Lütfen tüm değerleri geçerli sayı olarak girin!")
         st.stop()
 
     df_calc = df_analysis.copy()
-    sq_terms = []
-    for col_name, val in field_map.items():
-        if col_name and val is not None and col_name in df_calc.columns:
-            seri = pd.to_numeric(df_calc[col_name], errors='coerce')
-            if seri.notna().sum() > 0:
-                sq_terms.append((seri - val) ** 2)
 
-    df_calc['Mesafe'] = np.sqrt(sum(sq_terms)) if sq_terms else 0.0
+    fark_ms1 = (df_calc['MS1'] - ms1_v) ** 2 if ms1_v > 0 else 0
+    fark_msx = (df_calc['MSX'] - msx_v) ** 2 if msx_v > 0 else 0
+    fark_ms2 = (df_calc['MS2'] - ms2_v) ** 2 if ms2_v > 0 else 0
 
-    benzerler, aktif_tol, bulundu = excel_filtre_sirala(
-        df_calc, field_map, liste_limiti, tumunu_goster, akilli_tolerans
+    fark_iy1 = (df_calc[iy1_col] - iy1_v) ** 2 if (iy1_col and iy1_v > 0) else 0
+    fark_iyx = (df_calc[iyx_col] - iyx_v) ** 2 if (iyx_col and iyx_v > 0) else 0
+    fark_iy2 = (df_calc[iy2_col] - iy2_v) ** 2 if (iy2_col and iy2_v > 0) else 0
+
+    fark_2y1 = (df_calc[y2_1_col] - y2_1_v) ** 2 if (y2_1_col and y2_1_v > 0) else 0
+    fark_2yx = (df_calc[y2_x_col] - y2_x_v) ** 2 if (y2_x_col and y2_x_v > 0) else 0
+    fark_2y2 = (df_calc[y2_2_col] - y2_2_v) ** 2 if (y2_2_col and y2_2_v > 0) else 0
+
+    fark_kg_var = (df_calc[kg_var_col] - kg_var_v) ** 2 if (kg_var_col and kg_var_v > 0) else 0
+
+    df_calc['Mesafe'] = np.sqrt(
+        fark_ms1 + fark_msx + fark_ms2 +
+        fark_iy1 + fark_iyx + fark_iy2 +
+        fark_2y1 + fark_2yx + fark_2y2 +
+        fark_kg_var
     )
 
-    if not bulundu or benzerler.empty:
-        st.session_state["last_analysis"] = {
-            "benzerler": pd.DataFrame(),
-            "info_msg": "",
-            "warn_msg": "Maç Bulunamadı",
-            "mac_adi": mac_adi_input.strip(),
-        }
-    else:
-        mod_etiketi = "🤖 Akıllı Tolerans (Otomatik)" if akilli_tolerans else "🎯 Standart Tolerans"
-        if tumunu_goster:
-            info_msg = f"{mod_etiketi} (±{aktif_tol}): {len(benzerler)} maç bulundu. Hepsi listeleniyor."
+    info_msg = ""
+    warn_msg = ""
+
+    if otomatik_mod:
+        secilen_tol = 0.02
+        filtre = pd.Series(True, index=df_calc.index)
+
+        for t in [0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.20]:
+            temp_filtre = pd.Series(True, index=df_calc.index)
+            if ms1_v > 0:
+                temp_filtre &= (df_calc['MS1'] >= ms1_v - t) & (df_calc['MS1'] <= ms1_v + t)
+            if msx_v > 0:
+                temp_filtre &= (df_calc['MSX'] >= msx_v - t) & (df_calc['MSX'] <= msx_v + t)
+            if ms2_v > 0:
+                temp_filtre &= (df_calc['MS2'] >= ms2_v - t) & (df_calc['MS2'] <= ms2_v + t)
+            if iy1_col and iy1_v > 0:
+                temp_filtre &= (df_calc[iy1_col] >= iy1_v - t) & (df_calc[iy1_col] <= iy1_v + t)
+            if iyx_col and iyx_v > 0:
+                temp_filtre &= (df_calc[iyx_col] >= iyx_v - t) & (df_calc[iyx_col] <= iyx_v + t)
+            if iy2_col and iy2_v > 0:
+                temp_filtre &= (df_calc[iy2_col] >= iy2_v - t) & (df_calc[iy2_col] <= iy2_v + t)
+            if y2_1_col and y2_1_v > 0:
+                temp_filtre &= (df_calc[y2_1_col] >= y2_1_v - t) & (df_calc[y2_1_col] <= y2_1_v + t)
+            if y2_x_col and y2_x_v > 0:
+                temp_filtre &= (df_calc[y2_x_col] >= y2_x_v - t) & (df_calc[y2_x_col] <= y2_x_v + t)
+            if y2_2_col and y2_2_v > 0:
+                temp_filtre &= (df_calc[y2_2_col] >= y2_2_v - t) & (df_calc[y2_2_col] <= y2_2_v + t)
+            if kg_var_col and kg_var_v > 0:
+                temp_filtre &= (df_calc[kg_var_col] >= kg_var_v - t) & (df_calc[kg_var_col] <= kg_var_v + t)
+
+            secilen_tol = t
+            if temp_filtre.sum() >= 20 or t == 0.20:
+                filtre = temp_filtre
+                break
+
+        df_tolerans = df_calc[filtre].copy()
+
+        if not df_tolerans.empty:
+            if surpriz_oncelik:
+                def check_surpriz_row(row):
+                    e_iy, d_iy = skor_ayir(row['İY SKOR'])
+                    e_ms, d_ms = skor_ayir(row['MS SKOR'])
+                    h = '1' if e_iy > d_iy else ('2' if d_iy > e_iy else 'X')
+                    f = '1' if e_ms > d_ms else ('2' if d_ms > e_ms else 'X')
+                    return 1 if f"{h}/{f}" in ['1/2', '2/1'] else 0
+
+                df_tolerans['surpriz_flag'] = df_tolerans.apply(check_surpriz_row, axis=1)
+                df_tolerans = df_tolerans.sort_values(by=['surpriz_flag', 'Mesafe'], ascending=[False, True]).copy()
+            else:
+                df_tolerans = df_tolerans.sort_values('Mesafe').copy()
+
+            toplam_bulunan = len(df_tolerans)
+            if tumunu_goster:
+                benzerler = df_tolerans.copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. Hepsi listeleniyor."
+            else:
+                benzerler = df_tolerans.head(20).copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın 20 tanesi listeleniyor."
         else:
-            info_msg = f"{mod_etiketi} (±{aktif_tol}): En fazla {liste_limiti} maç listeleniyor ({len(benzerler)} maç gösteriliyor)."
+            warn_msg = "⚠️ Bu aralıkta tam eşleşme bulunamadı, en yakın maçlar listeleniyor."
+            benzerler = df_calc.sort_values('Mesafe').head(20).copy()
+    else:
+        info_msg = "🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın 20 maç listeleniyor."
+        benzerler = df_calc.sort_values('Mesafe').head(20).copy()
 
-        st.session_state["last_analysis"] = {
-            "benzerler": benzerler,
-            "info_msg": info_msg,
-            "warn_msg": "",
-            "mac_adi": mac_adi_input.strip(),
-        }
+    st.session_state["last_analysis"] = {
+        "benzerler": benzerler,
+        "info_msg": info_msg,
+        "warn_msg": warn_msg,
+        "mac_adi": mac_adi_input.strip(),
+        "ai_advisor_aktif": ai_advisor_aktif,
+    }
 
 
-if "last_analysis" in st.session_state:
+if "last_analysis" in st.session_state and not st.session_state["last_analysis"]["benzerler"].empty:
     res = st.session_state["last_analysis"]
     benzerler = res["benzerler"].copy()
     mac_adi_kayitli = res["mac_adi"]
+    ai_advisor_aktif_kayitli = res["ai_advisor_aktif"]
 
-    if res.get("warn_msg") == "Maç Bulunamadı":
-        st.warning("Maç Bulunamadı")
-    elif not benzerler.empty:
-        if res.get("info_msg"):
-            st.info(res["info_msg"])
+    if res.get("info_msg"):
+        st.info(res["info_msg"])
+    if res.get("warn_msg"):
+        st.warning(res["warn_msg"])
 
-        benzerler[['iy_e', 'iy_d']] = benzerler['İY SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
-        benzerler[['ms_e', 'ms_d']] = benzerler['MS SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
+    benzerler[['iy_e', 'iy_d']] = benzerler['İY SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
+    benzerler[['ms_e', 'ms_d']] = benzerler['MS SKOR'].apply(lambda x: pd.Series(skor_ayir(x)))
 
-        benzerler['iy_toplam'] = benzerler['iy_e'] + benzerler['iy_d']
-        benzerler['ms_toplam'] = benzerler['ms_e'] + benzerler['ms_d']
-        benzerler['kg_var'] = (benzerler['ms_e'] > 0) & (benzerler['ms_d'] > 0)
+    benzerler['iy_toplam'] = benzerler['iy_e'] + benzerler['iy_d']
+    benzerler['ms_toplam'] = benzerler['ms_e'] + benzerler['ms_d']
+    benzerler['kg_var'] = (benzerler['ms_e'] > 0) & (benzerler['ms_d'] > 0)
 
-        iy_kg_var = (benzerler['iy_e'] > 0) & (benzerler['iy_d'] > 0)
-        ikinci_yari_e = benzerler['ms_e'] - benzerler['iy_e']
-        ikinci_yari_d = benzerler['ms_d'] - benzerler['iy_d']
-        ikinci_yari_kg_var = (ikinci_yari_e > 0) & (ikinci_yari_d > 0)
+    iy_kg_var = (benzerler['iy_e'] > 0) & (benzerler['iy_d'] > 0)
+    ikinci_yari_e = benzerler['ms_e'] - benzerler['iy_e']
+    ikinci_yari_d = benzerler['ms_d'] - benzerler['iy_d']
+    ikinci_yari_kg_var = (ikinci_yari_e > 0) & (ikinci_yari_d > 0)
 
-        benzerler['her_iki_yari_kg_var'] = iy_kg_var & ikinci_yari_kg_var
+    benzerler['her_iki_yari_kg_var'] = iy_kg_var & ikinci_yari_kg_var
 
-        def get_ht_ft(row):
-            ht = '1' if row['iy_e'] > row['iy_d'] else ('2' if row['iy_d'] > row['iy_e'] else 'X')
-            ft = '1' if row['ms_e'] > row['ms_d'] else ('2' if row['ms_d'] > row['ms_e'] else 'X')
-            return f"{ht}/{ft}"
+    def get_ht_ft(row):
+        ht = '1' if row['iy_e'] > row['iy_d'] else ('2' if row['iy_d'] > row['iy_e'] else 'X')
+        ft = '1' if row['ms_e'] > row['ms_d'] else ('2' if row['ms_d'] > row['ms_e'] else 'X')
+        return f"{ht}/{ft}"
 
-        benzerler['HT/FT'] = benzerler.apply(get_ht_ft, axis=1)
+    benzerler['HT/FT'] = benzerler.apply(get_ht_ft, axis=1)
 
-        toplam_mac = len(benzerler)
-        iy_05 = round((benzerler['iy_toplam'] >= 1).mean() * 100)
-        iy_15 = round((benzerler['iy_toplam'] >= 2).mean() * 100)
-        ms_25 = round((benzerler['ms_toplam'] >= 3).mean() * 100)
-        ms_35 = round((benzerler['ms_toplam'] >= 4).mean() * 100)
-        ms_6plus_pct = round((benzerler['ms_toplam'] >= 6).mean() * 100)
-        her_iki_yari_kg_pct = round(benzerler['her_iki_yari_kg_var'].mean() * 100)
-        kg_v = round(benzerler['kg_var'].mean() * 100)
+    toplam_mac = len(benzerler)
+    iy_05 = round((benzerler['iy_toplam'] >= 1).mean() * 100)
+    iy_15 = round((benzerler['iy_toplam'] >= 2).mean() * 100)
+    ms_25 = round((benzerler['ms_toplam'] >= 3).mean() * 100)
+    ms_35 = round((benzerler['ms_toplam'] >= 4).mean() * 100)
+    ms_6plus_pct = round((benzerler['ms_toplam'] >= 6).mean() * 100)
+    her_iki_yari_kg_pct = round(benzerler['her_iki_yari_kg_var'].mean() * 100)
+    kg_v = round(benzerler['kg_var'].mean() * 100)
 
+    st.markdown(f"""
+    <div style="display: flex; gap: 6px; margin-bottom: 4px;">
+        <div class="stat-card" style="flex: 1; margin-bottom: 0;">
+            <b>🟢 İY 0.5+</b> : %{iy_05} <span style="color:#9ca3af;">[60-90]</span><br>
+            <b>🟢 İY 1.5+</b> : %{iy_15} <span style="color:#9ca3af;">[15-45]</span><br>
+            <b>🔥 6+ GOL</b> : %{ms_6plus_pct} <span style="color:#f59e0b;">[SÜRPRİZ]</span><br>
+            <b>🏆 KG VAR</b> : %{kg_v} <span style="color:#9ca3af;">[50-80]</span>
+        </div>
+        <div class="stat-card" style="flex: 1; margin-bottom: 0;">
+            <b>🟢 MS 2.5+</b> : %{ms_25} <span style="color:#9ca3af;">[20-50]</span><br>
+            <b>🟢 MS 3.5+</b> : %{ms_35} <span style="color:#9ca3af;">[5-35]</span><br>
+            <b>⚡ İY/2Y KG</b> : %{her_iki_yari_kg_pct} <span style="color:#f59e0b;">[İKİ YARI]</span>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("<p style='font-size: 11px; font-weight: bold; color: #38bdf8; margin: 0 0 2px 0;'>📊 SKOR TRENDLERİ (ÖZET - STANDART/AI MODU)</p>", unsafe_allow_html=True)
+
+    iy_counts = benzerler['İY SKOR'].value_counts().head(6)
+    ms_counts = benzerler['MS SKOR'].value_counts().head(6)
+
+    iy_lines = [f"🟢 <b>{sk}:</b> {c} (%{int((c/toplam_mac)*100)})" for sk, c in iy_counts.items()]
+    ms_lines = [f"🟢 <b>{sk}:</b> {c} (%{int((c/toplam_mac)*100)})" for sk, c in ms_counts.items()]
+
+    st.markdown(f"""
+    <div style="display: flex; gap: 6px; margin-bottom: 6px;">
+        <div style="flex: 1; background-color: #111827; border: 1px solid #1f2c47; padding: 6px 8px; border-radius: 6px; font-size: 10px; font-family: sans-serif; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">
+            <b style="color: #38bdf8;">⚽ İY SKOR</b><br>{"<br>".join(iy_lines)}
+        </div>
+        <div style="flex: 1; background-color: #111827; border: 1px solid #1f2c47; padding: 6px 8px; border-radius: 6px; font-size: 10px; font-family: sans-serif; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">
+            <b style="color: #38bdf8;">⚽ MS SKOR</b><br>{"<br>".join(ms_lines)}
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if mac_adi_kayitli:
         st.markdown(f"""
-        <div style="display: flex; gap: 6px; margin-bottom: 4px;">
-            <div class="stat-card" style="flex: 1; margin-bottom: 0;">
-                <b>🟢 İY 0.5+</b> : %{iy_05} <span style="color:#9ca3af;">[60-90]</span><br>
-                <b>🟢 İY 1.5+</b> : %{iy_15} <span style="color:#9ca3af;">[15-45]</span><br>
-                <b>🔥 6+ GOL</b> : %{ms_6plus_pct} <span style="color:#f59e0b;">[SÜRPRİZ]</span><br>
-                <b>🏆 KG VAR</b> : %{kg_v} <span style="color:#9ca3af;">[50-80]</span>
-            </div>
-            <div class="stat-card" style="flex: 1; margin-bottom: 0;">
-                <b>🟢 MS 2.5+</b> : %{ms_25} <span style="color:#9ca3af;">[20-50]</span><br>
-                <b>🟢 MS 3.5+</b> : %{ms_35} <span style="color:#9ca3af;">[5-35]</span><br>
-                <b>⚡ İY/2Y KG</b> : %{her_iki_yari_kg_pct} <span style="color:#f59e0b;">[İKİ YARI]</span>
-            </div>
+        <div style="background: linear-gradient(135deg, #0369a1 0%, #0f172a 100%); color: #38bdf8; padding: 8px 12px; border-radius: 6px; font-size: 13px; font-weight: bold; text-align: center; margin-bottom: 6px; border: 1px solid #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);">
+            📌 ANALİZ EDİLEN MAÇ : {mac_adi_kayitli.upper()}
         </div>
         """, unsafe_allow_html=True)
 
-        st.markdown("<p style='font-size: 11px; font-weight: bold; color: #38bdf8; margin: 0 0 2px 0;'>📊 SKOR TRENDLERİ (ÖZET)</p>", unsafe_allow_html=True)
+    lines = []
+    header_line = f"{'EV - DEPLASMAN':<22} | {'İY':<4} | {'MS':<4} | {'HT/FT'}"
+    sep_line = "-" * 48
 
-        iy_counts = benzerler['İY SKOR'].value_counts().head(6)
-        ms_counts = benzerler['MS SKOR'].value_counts().head(6)
+    lines.append(f"<span style='color:#00FF66;'><b>{header_line}</b></span>")
+    lines.append(f"<span style='color:#00FF66;'>{sep_line}</span>")
 
-        iy_lines = [f"🟢 <b>{sk}:</b> {c} (%{int((c/toplam_mac)*100)})" for sk, c in iy_counts.items()]
-        ms_lines = [f"🟢 <b>{sk}:</b> {c} (%{int((c/toplam_mac)*100)})" for sk, c in ms_counts.items()]
+    donus_sayisi = 0
+    for _, row in benzerler.iterrows():
+        ev = str(row.get('EV SAHİBİ', ''))[:10]
+        dep = str(row.get('DEPLASMAN', ''))[:10]
+        mac_adi = f"{ev}-{dep}".ljust(22)
+        iy_s = str(row.get('İY SKOR', '')).ljust(4)
+        ms_s = str(row.get('MS SKOR', '')).ljust(4)
+        ht_ft = str(row.get('HT/FT', ''))
+        ms_toplam = row['ms_toplam']
 
-        st.markdown(f"""
-        <div style="display: flex; gap: 6px; margin-bottom: 6px;">
-            <div style="flex: 1; background-color: #111827; border: 1px solid #1f2c47; padding: 6px 8px; border-radius: 6px; font-size: 10px; font-family: sans-serif; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">
-                <b style="color: #38bdf8;">⚽ İY SKOR</b><br>{"<br>".join(iy_lines)}
-            </div>
-            <div style="flex: 1; background-color: #111827; border: 1px solid #1f2c47; padding: 6px 8px; border-radius: 6px; font-size: 10px; font-family: sans-serif; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">
-                <b style="color: #38bdf8;">⚽ MS SKOR</b><br>{"<br>".join(ms_lines)}
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+        is_donus = ht_ft in ['1/2', '2/1']
+        is_6plus = ms_toplam >= 6
+        is_1x = ht_ft == '1/X'
+        is_2x = ht_ft == '2/X'
 
-        if mac_adi_kayitli:
-            st.markdown(f"""
-            <div style="background: linear-gradient(135deg, #0369a1 0%, #0f172a 100%); color: #38bdf8; padding: 8px 12px; border-radius: 6px; font-size: 13px; font-weight: bold; text-align: center; margin-bottom: 6px; border: 1px solid #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);">
-                📌 ANALİZ EDİLEN MAÇ : {mac_adi_kayitli.upper()}
-            </div>
-            """, unsafe_allow_html=True)
-
-        lines = []
-        header_line = f"{'EV - DEPLASMAN':<22} | {'İY':<4} | {'MS':<4} | {'HT/FT'}"
-        sep_line = "-" * 48
-
-        lines.append(f"<span style='color:#00FF66;'><b>{header_line}</b></span>")
-        lines.append(f"<span style='color:#00FF66;'>{sep_line}</span>")
-
-        donus_sayisi = 0
-        for _, row in benzerler.iterrows():
-            ev = str(row.get('EV SAHİBİ', ''))[:10]
-            dep = str(row.get('DEPLASMAN', ''))[:10]
-            mac_adi = f"{ev}-{dep}".ljust(22)
-            iy_s = str(row.get('İY SKOR', '')).ljust(4)
-            ms_s = str(row.get('MS SKOR', '')).ljust(4)
-            ht_ft = str(row.get('HT/FT', ''))
-            ms_toplam = row['ms_toplam']
-
-            is_donus = ht_ft in ['1/2', '2/1']
-            is_1x = ht_ft == '1/X'
-            is_2x = ht_ft == '2/X'
-            is_6plus = ms_toplam >= 6
-
-            if is_donus:
-                donus_sayisi += 1
-                ht_ft_disp = f"{ht_ft} 🔥"
-            elif is_1x or is_2x:
-                ht_ft_disp = f"{ht_ft} ⚡"
-            else:
-                ht_ft_disp = ht_ft
-
-            line_str = f"{mac_adi} | {iy_s} | {ms_s} | {ht_ft_disp}"
-
-            renk = "#00FF66"
-            font_weight = "normal"
-            if is_6plus:
-                renk = "#FF3333"
-                font_weight = "bold"
-            elif is_donus:
-                renk = "#FF8C00"
-                font_weight = "bold"
-            elif is_1x:
-                renk = "#FFD700"
-                font_weight = "bold"
-            elif is_2x:
-                renk = "#00BFFF"
-                font_weight = "bold"
-
-            lines.append(f"<span style='color:{renk}; font-weight:{font_weight};'>{line_str}</span>")
-
-        terminal_box = f"""
-        <div style="background-color: #000000; padding: 8px; border-radius: 6px; font-family: 'Courier New', monospace; font-size: 10.5px; line-height: 1.35; white-space: pre; overflow-x: auto; border: 1px solid #333;">
-        {"<br>".join(lines)}
-        </div>
-        """
-        st.markdown(terminal_box, unsafe_allow_html=True)
-
-        donus_orani = round((donus_sayisi / toplam_mac) * 100) if toplam_mac > 0 else 0
-        if donus_orani >= 8 or donus_sayisi >= 2:
-            uyari_mesaji = f"🚨 KRİTİK ALARM : Bu Oran Havuzu %{donus_orani} Oranında ({donus_sayisi} Maç) Maç İçi Ters Köşe (1/2 veya 2/1) Potansiyeli Taşıyor!"
-            st.markdown(f'<div class="neon-alert-danger">{uyari_mesaji}</div>', unsafe_allow_html=True)
+        if is_donus:
+            donus_sayisi += 1
+            ht_ft_disp = f"{ht_ft} 🔥"
         else:
-            uyari_mesaji = "✅ PİYASA DENGELİ : Bu Liste İstikrarlı Seyrediyor (Ters köşe riski düşük)."
-            st.markdown(f'<div class="neon-alert-success">{uyari_mesaji}</div>', unsafe_allow_html=True)
+            ht_ft_disp = ht_ft
+
+        line_str = f"{mac_adi} | {iy_s} | {ms_s} | {ht_ft_disp}"
+
+        renk = "#00FF66"
+        font_weight = "normal"
+        if is_6plus:
+            renk = "#FF3333"
+            font_weight = "bold"
+        elif is_donus:
+            renk = "#FF8C00"
+            font_weight = "bold"
+        elif is_1x:
+            renk = "#FFD700"
+            font_weight = "bold"
+        elif is_2x:
+            renk = "#00BFFF"
+            font_weight = "bold"
+
+        lines.append(f"<span style='color:{renk}; font-weight:{font_weight};'>{line_str}</span>")
+
+    terminal_box = f"""
+    <div style="background-color: #000000; padding: 8px; border-radius: 6px; font-family: 'Courier New', monospace; font-size: 10.5px; line-height: 1.35; white-space: pre; overflow-x: auto; border: 1px solid #333;">
+    {"<br>".join(lines)}
+    </div>
+    """
+    st.markdown(terminal_box, unsafe_allow_html=True)
+
+    donus_orani = round((donus_sayisi / toplam_mac) * 100) if toplam_mac > 0 else 0
+    if donus_orani >= 8 or donus_sayisi >= 2:
+        uyari_mesaji = f"🚨 KRİTİK ALARM : Bu Oran Havuzu %{donus_orani} Oranında ({donus_sayisi} Maç) Maç İçi Ters Köşe (1/2 veya 2/1) Potansiyeli Taşıyor!"
+        st.markdown(f'<div class="neon-alert-danger">{uyari_mesaji}</div>', unsafe_allow_html=True)
+    else:
+        uyari_mesaji = "✅ PİYASA DENGELİ : Oran Havuzu İstikrarlı Seyrediyor (Ters köşe riski düşük)."
+        st.markdown(f'<div class="neon-alert-success">{uyari_mesaji}</div>', unsafe_allow_html=True)
+
+    if ai_advisor_aktif_kayitli:
+        t_a, t_b = split_match_title(mac_adi_kayitli)
+        form_a = get_team_last_n_form(df_all, t_a, n=5) if t_a else None
+        form_b = get_team_last_n_form(df_all, t_b, n=5) if t_b else None
+
+        pool_stats = {
+            "toplam_mac": toplam_mac,
+            "kg_v": kg_v,
+            "ms_25": ms_25,
+            "ms_35": ms_35,
+            "ms_6plus_pct": ms_6plus_pct,
+            "donus_orani": donus_orani,
+            "donus_sayisi": donus_sayisi,
+        }
+        ai_tags, ai_notes = build_ai_advisor_summary(pool_stats, iy_counts.to_dict(), ms_counts.to_dict(), form_a, form_b)
+
+        tags_html = " ".join(
+            [f"<span style='background:#1e293b; color:#38bdf8; border:1px solid #38bdf8; padding:2px 6px; border-radius:4px; font-size:10px; font-weight:bold; margin-right:4px;'>{tg}</span>" for tg in ai_tags]
+        )
+        notes_html = "<br>• " + "<br>• ".join(ai_notes) if ai_notes else ""
+
+        st.markdown(f"""
+        <div class="ai-box">
+            <div style="font-weight:bold; color:#38bdf8; font-size:12px; margin-bottom:4px;">🧠 YAPAY ZEKA FORM & SİNYAL YORUMU</div>
+            <div style="margin-bottom:6px;">{tags_html}</div>
+            <div style="color:#e2e8f0;">• {notes_html.lstrip("<br>• ")}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+else:
+    if btn_analiz:
+        st.warning("Lütfen analiz için geçerli oranlar girin.")
 
 st.markdown("---")
 st.markdown("<h3 style='color: #38bdf8; font-size: 16px;'>🔍 İki Takım Arasındaki Geçmiş Maçları Listele</h3>", unsafe_allow_html=True)
