@@ -190,6 +190,7 @@ st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margi
 kg_var_input = st.text_input("KG VAR", value="")
 
 otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
+tumunu_goster = st.checkbox("📋 Bulunan tüm maçları listede göster (Sınır olmasın)", value=False)
 btn_analiz = st.button("ANALİZ ET 🚀", use_container_width=True, type="primary")
 
 if btn_analiz:
@@ -278,18 +279,24 @@ if btn_analiz:
                 by=['is_surpriz', 'Mesafe'], ascending=[False, True]
             ).copy()
             toplam_bulunan = len(df_tolerans)
-            benzerler = df_tolerans.head(LISTE_LIMITI).copy()
-            info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {LISTE_LIMITI} tanesi listeleniyor."
+            if tumunu_goster:
+                benzerler = df_tolerans.copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. Hepsi listeleniyor."
+            else:
+                benzerler = df_tolerans.head(LISTE_LIMITI).copy()
+                info_msg = f"🤖 AI Modu: ±{secilen_tol} toleransla {toplam_bulunan} maç bulundu. En yakın {LISTE_LIMITI} tanesi listeleniyor."
         else:
             warn_msg = "⚠️ Bu aralıkta tam eşleşme bulunamadı, en yakın maçlar listeleniyor."
-            benzerler = df_calc.sort_values(
-                by=['is_surpriz', 'Mesafe'], ascending=[False, True]
-            ).head(LISTE_LIMITI).copy()
+            df_sorted_all = df_calc.sort_values(by=['is_surpriz', 'Mesafe'], ascending=[False, True]).copy()
+            benzerler = df_sorted_all.copy() if tumunu_goster else df_sorted_all.head(LISTE_LIMITI).copy()
     else:
-        info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {LISTE_LIMITI} maç listeleniyor."
-        benzerler = df_calc.sort_values(
-            by=['is_surpriz', 'Mesafe'], ascending=[False, True]
-        ).head(LISTE_LIMITI).copy()
+        df_sorted_std = df_calc.sort_values(by=['is_surpriz', 'Mesafe'], ascending=[False, True]).copy()
+        if tumunu_goster:
+            benzerler = df_sorted_std.copy()
+            info_msg = "🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile tüm maçlar listeleniyor."
+        else:
+            benzerler = df_sorted_std.head(LISTE_LIMITI).copy()
+            info_msg = f"🎯 Standart Mod: Sıfır tolerans (doğrudan en yakın mesafe) ile en yakın {LISTE_LIMITI} maç listeleniyor."
 
     st.session_state["last_analysis"] = {
         "benzerler": benzerler,
