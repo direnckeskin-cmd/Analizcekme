@@ -120,32 +120,31 @@ def build_partial_match_score(df_analysis, field_map, tol):
     return puan
 
 
-def auto_tolerance_candidates(base_tol):
+def auto_tolerance_candidates():
     """Dardan başlayıp adım adım açılan tolerans aday listesi üretir."""
-    adimlar = [
+    return [
         0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15, 0.20,
         0.25, 0.35, 0.50, 0.75, 1.00, 1.50, 2.00
     ]
-    if base_tol > 0:
-        adimlar.append(round(float(base_tol), 4))
-    return sorted({round(x, 4) for x in adimlar if x > 0})
 
 
-def excel_filtre_sirala(df_analysis, field_map, base_tol, secilen_limit, tumunu_goster, akilli_tolerans):
+def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, akilli_tolerans):
     """
     - Boş kutular filtre dışı kalır, dolu kutuların tamamı tolerans aralığında olmalıdır.
     - Akıllı Tolerans açıksa dar toleranstan başlayıp hedef maç sayısına ulaştığı noktada kendi ayarlar.
+    - Akıllı Tolerans kapalıysa varsayılan 0.50 toleransla en yakın maçları getirir.
     - 1/2 ve 2/1 dönüşler en üste dizilir, altında oran yakınlığına (Mesafe) göre sıralanır.
     """
     limit_sayi = max(int(secilen_limit), 1)
     hedef_adet = 999999 if tumunu_goster else limit_sayi
-    aktif_tol = base_tol
 
     if akilli_tolerans:
-        adaylar = auto_tolerance_candidates(base_tol)
+        adaylar = auto_tolerance_candidates()
         en_iyi_maske = None
         en_iyi_sayi = -1
-        en_iyi_tol = adaylar[0] if adaylar else base_tol
+        en_iyi_tol = adaylar[0]
+        aktif_tol = adaylar[0]
+        maske = pd.Series(False, index=df_analysis.index)
 
         for t in adaylar:
             temp_maske, active_count = build_band_mask(df_analysis, field_map, t)
@@ -170,12 +169,13 @@ def excel_filtre_sirala(df_analysis, field_map, base_tol, secilen_limit, tumunu_
 
         _, active_count = build_band_mask(df_analysis, field_map, aktif_tol)
     else:
+        aktif_tol = 0.50
         maske, active_count = build_band_mask(df_analysis, field_map, aktif_tol)
 
     filtered = df_analysis[maske].copy()
 
-    if filtered.empty and akilli_tolerans and active_count > 0:
-        en_genis_tol = max(base_tol, 2.00)
+    if filtered.empty and active_count > 0:
+        en_genis_tol = 2.00
         puan_serisi = build_partial_match_score(df_analysis, field_map, en_genis_tol)
         max_puan = int(puan_serisi.max())
         if max_puan > 0:
@@ -330,12 +330,8 @@ with col8:
 with col9:
     y2_2_input = st.text_input("2Y 2", value="")
 
-st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR) & TOLERANS</p>", unsafe_allow_html=True)
-col_kg, col_tol = st.columns(2)
-with col_kg:
-    kg_var_input = st.text_input("KG VAR", value="")
-with col_tol:
-    tolerans_input = st.text_input("Tolerans (±)", value="0.5")
+st.markdown("<p style='font-size: 12px; font-weight: bold; color: #38bdf8; margin: 6px 0 4px 0;'>🏆 KARŞILIKLI GOL (KG VAR)</p>", unsafe_allow_html=True)
+kg_var_input = st.text_input("KG VAR", value="")
 
 liste_limiti = int(st.selectbox("🔢 Listelenecek Maç Sayısı", options=[20, 30, 50], index=0))
 akilli_tolerans = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
@@ -352,11 +348,6 @@ def parse_optional_float(raw_str):
 
 if btn_analiz:
     try:
-        tol_val = parse_optional_float(tolerans_input)
-        if tol_val is None or tol_val < 0:
-            st.error("Lütfen geçerli bir tolerans değeri girin (Örn: 0.5).")
-            st.stop()
-
         field_map = {
             ms1_col: parse_optional_float(ms1_input),
             msx_col: parse_optional_float(msx_input),
@@ -370,7 +361,7 @@ if btn_analiz:
             kg_var_col: parse_optional_float(kg_var_input),
         }
     except ValueError:
-        st.error("Lütfen tüm oran ve tolerans değerlerini geçerli sayı olarak girin!")
+        st.error("Lütfen tüm oran değerlerini geçerli sayı olarak girin!")
         st.stop()
 
     df_calc = df_analysis.copy()
@@ -384,7 +375,7 @@ if btn_analiz:
     df_calc['Mesafe'] = np.sqrt(sum(sq_terms)) if sq_terms else 0.0
 
     benzerler, aktif_tol, bulundu = excel_filtre_sirala(
-        df_calc, field_map, tol_val, liste_limiti, tumunu_goster, akilli_tolerans
+        df_calc, field_map, liste_limiti, tumunu_goster, akilli_tolerans
     )
 
     if not bulundu or benzerler.empty:
@@ -395,7 +386,7 @@ if btn_analiz:
             "mac_adi": mac_adi_input.strip(),
         }
     else:
-        mod_etiketi = "🤖 Akıllı Tolerans (Otomatik)" if akilli_tolerans else "🎯 Sabit Tolerans"
+        mod_etiketi = "🤖 Akıllı Tolerans (Otomatik)" if akilli_tolerans else "🎯 Standart Tolerans"
         if tumunu_goster:
             info_msg = f"{mod_etiketi} (±{aktif_tol}): {len(benzerler)} maç bulundu. Hepsi listeleniyor."
         else:
