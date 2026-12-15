@@ -132,7 +132,6 @@ def excel_filtre_sirala(df_analysis, field_map, secilen_limit, tumunu_goster, ak
     """
     - Boş kutular filtre dışı kalır, dolu kutuların tamamı tolerans aralığında olmalıdır.
     - Akıllı Tolerans açıksa dar toleranstan başlayıp hedef maç sayısına ulaştığı noktada kendi ayarlar.
-    - Akıllı Tolerans kapalıysa varsayılan 0.50 toleransla en yakın maçları getirir.
     - 1/2 ve 2/1 dönüşler en üste dizilir, altında oran yakınlığına (Mesafe) göre sıralanır.
     """
     limit_sayi = max(int(secilen_limit), 1)
