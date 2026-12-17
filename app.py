@@ -320,6 +320,7 @@ kg_var_input = st.text_input("KG VAR", value="")
 
 otomatik_mod = st.checkbox("🤖 Akıllı Tolerans (AI)", value=True)
 surpriz_oncelik = st.checkbox("🔥 Sürprizleri (1/2 - 2/1) Öne Çek", value=True)
+surpriz_1x_2x_oncelik = st.checkbox("⚡ Sürprizleri (1/X - 2/X) Öne Çek", value=False)
 tumunu_goster = st.checkbox("📋 Bulunan tüm maçları listede göster (Sınır olmasın)", value=False)
 ai_advisor_aktif = st.checkbox("🧠 Yapay Zeka Form & Sinyal Yorumu (Son 5 Maç + Havuz)", value=True)
 btn_analiz = st.button("ANALİZ ET 🚀", use_container_width=True, type="primary")
@@ -401,16 +402,22 @@ if btn_analiz:
         df_tolerans = df_calc[filtre].copy()
 
         if not df_tolerans.empty:
-            if surpriz_oncelik:
-                def check_surpriz_row(row):
+            if surpriz_oncelik or surpriz_1x_2x_oncelik:
+                def check_surpriz_rank(row):
                     e_iy, d_iy = skor_ayir(row['İY SKOR'])
                     e_ms, d_ms = skor_ayir(row['MS SKOR'])
                     h = '1' if e_iy > d_iy else ('2' if d_iy > e_iy else 'X')
                     f = '1' if e_ms > d_ms else ('2' if d_ms > e_ms else 'X')
-                    return 1 if f"{h}/{f}" in ['1/2', '2/1'] else 0
+                    ht_ft_val = f"{h}/{f}"
 
-                df_tolerans['surpriz_flag'] = df_tolerans.apply(check_surpriz_row, axis=1)
-                df_tolerans = df_tolerans.sort_values(by=['surpriz_flag', 'Mesafe'], ascending=[False, True]).copy()
+                    if surpriz_oncelik and ht_ft_val in ['1/2', '2/1']:
+                        return 0
+                    if surpriz_1x_2x_oncelik and ht_ft_val in ['1/X', '2/X']:
+                        return 1
+                    return 2
+
+                df_tolerans['surpriz_rank'] = df_tolerans.apply(check_surpriz_rank, axis=1)
+                df_tolerans = df_tolerans.sort_values(by=['surpriz_rank', 'Mesafe'], ascending=[True, True]).copy()
             else:
                 df_tolerans = df_tolerans.sort_values('Mesafe').copy()
 
